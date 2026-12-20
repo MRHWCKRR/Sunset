@@ -11,6 +11,7 @@ const char *videoModeLabel();
 const char *videoSpeedLabel();
 void cycleVideoMode();
 void cycleVideoSpeed();
+void initVideoSettings();
 uint16_t videoRenderedFpsTenths();
 uint32_t videoPositionFrame();
 // Return false to skip the legacy index scan and play without seeking.

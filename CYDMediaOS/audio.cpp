@@ -1,0 +1,249 @@
+#include "audio.hpp"
+#include <esp32-hal-bt.h>
+#include <esp_bt.h>
+#include <esp_bt_main.h>
+#include <esp_bt_device.h>
+#include <esp_gap_bt_api.h>
+#include <esp_a2dp_api.h>
+
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BLUEDROID_ENABLED) && defined(CONFIG_BT_CLASSIC_ENABLED)
+namespace {
+constexpr uint8_t MAX_DEVICES=16;
+constexpr size_t RING_SIZE=32768;
+constexpr uint32_t SAMPLE_RATE=44100;
+portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
+HeadphoneDevice devices[MAX_DEVICES]{};
+uint8_t count=0, selected[6]{};
+bool initAttempted=false,enabled=false,ready=false,scanning=false,connecting=false,connected=false,streaming=false,pendingConnect=false;
+bool audioPlaying=false,audioPaused=false,atEnd=false;
+char status[64]="Bluetooth off";
+uint32_t toneRemaining=0,tonePhase=0,lastCheck=0,connectStarted=0;
+File audioFile;
+uint8_t *ring=nullptr;
+size_t head=0,tail=0,queued=0;
+static void setStatus(const char *s){strncpy(status,s,sizeof(status)-1);status[sizeof(status)-1]=0;}
+static bool selectedPeer(const uint8_t *address){
+  portENTER_CRITICAL(&mux);
+  bool ok=(connecting||connected)&&memcmp(selected,address,6)==0;
+  portEXIT_CRITICAL(&mux);return ok;
+}
+static void gapCallback(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t *p){
+  if(event==ESP_BT_GAP_DISC_RES_EVT){
+    char name[48]{};
+    for(int i=0;i<p->disc_res.num_prop;++i){
+      auto &prop=p->disc_res.prop[i];
+      if(prop.type==ESP_BT_GAP_DEV_PROP_BDNAME&&prop.val&&prop.len>0){
+        memcpy(name,prop.val,min(size_t(prop.len),sizeof(name)-1));
+      }else if(prop.type==ESP_BT_GAP_DEV_PROP_EIR&&prop.val&&!name[0]){
+        uint8_t n=0;auto *eir=(uint8_t*)prop.val;
+        auto *s=esp_bt_gap_resolve_eir_data(eir,ESP_BT_EIR_TYPE_CMPL_LOCAL_NAME,&n);
+        if(!s)s=esp_bt_gap_resolve_eir_data(eir,ESP_BT_EIR_TYPE_SHORT_LOCAL_NAME,&n);
+        if(s&&n)memcpy(name,s,min(size_t(n),sizeof(name)-1));
+      }
+    }
+    portENTER_CRITICAL(&mux);
+    if(scanning){
+      uint8_t i=0;while(i<count&&memcmp(devices[i].address,p->disc_res.bda,6))++i;
+      if(i<MAX_DEVICES){
+        if(i==count){++count;memcpy(devices[i].address,p->disc_res.bda,6);devices[i].name[0]=0;}
+        if(name[0])memcpy(devices[i].name,name,sizeof(name));
+      }
+    }
+    portEXIT_CRITICAL(&mux);
+  }else if(event==ESP_BT_GAP_DISC_STATE_CHANGED_EVT){
+    portENTER_CRITICAL(&mux);
+    scanning=p->disc_st_chg.state==ESP_BT_GAP_DISCOVERY_STARTED;
+    if(!scanning&&!pendingConnect&&!connecting&&!connected)setStatus("Select your headphones");
+    portEXIT_CRITICAL(&mux);
+  }else if(event==ESP_BT_GAP_CFM_REQ_EVT){
+    esp_bt_gap_ssp_confirm_reply(p->cfm_req.bda,selectedPeer(p->cfm_req.bda));
+  }else if(event==ESP_BT_GAP_PIN_REQ_EVT){
+    esp_bt_pin_code_t pin={'0','0','0','0'};
+    bool ok=selectedPeer(p->pin_req.bda)&&!p->pin_req.min_16_digit;
+    esp_bt_gap_pin_reply(p->pin_req.bda,ok,4,pin);
+  }
+}
+static void a2dpCallback(esp_a2d_cb_event_t event,esp_a2d_cb_param_t *p){
+  portENTER_CRITICAL(&mux);
+  if(event==ESP_A2D_PROF_STATE_EVT){
+    ready=p->a2d_prof_stat.init_state==ESP_A2D_INIT_SUCCESS;
+    if(ready)setStatus("Ready to scan");
+  }else if(event==ESP_A2D_CONNECTION_STATE_EVT){
+    auto state=p->conn_stat.state;
+    connected=state==ESP_A2D_CONNECTION_STATE_CONNECTED;
+    connecting=state==ESP_A2D_CONNECTION_STATE_CONNECTING;
+    if(connected)setStatus("Headphones connected");
+    else if(connecting)setStatus("Connecting...");
+    else if(state==ESP_A2D_CONNECTION_STATE_DISCONNECTING)setStatus("Disconnecting...");
+    else{streaming=false;audioPlaying=false;audioPaused=false;toneRemaining=0;queued=0;setStatus("Disconnected");}
+  }else if(event==ESP_A2D_AUDIO_STATE_EVT){
+    streaming=p->audio_stat.state==ESP_A2D_AUDIO_STATE_STARTED;
+    if(streaming&&connected)setStatus("Audio ready");
+  }
+  bool start=event==ESP_A2D_MEDIA_CTRL_ACK_EVT&&connected&&
+    p->media_ctrl_stat.cmd==ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY&&p->media_ctrl_stat.status==ESP_A2D_MEDIA_CTRL_ACK_SUCCESS;
+  portEXIT_CRITICAL(&mux);
+  if(start)esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
+}
+static int32_t pcmCallback(uint8_t *data,int32_t len){
+  if(!data||len<=0)return 0;
+  memset(data,0,len);
+  portENTER_CRITICAL(&mux);
+  if(toneRemaining){
+    // A quiet integer triangle wave; same signed sample in left/right channels.
+    for(int32_t i=0;i+3<len&&toneRemaining;i+=4){
+      uint32_t phase=tonePhase%SAMPLE_RATE;
+      int32_t tri=phase<SAMPLE_RATE/2?int32_t(phase):int32_t(SAMPLE_RATE-phase);
+      int16_t v=int16_t((tri*2400)/int32_t(SAMPLE_RATE/2)-1200);
+      data[i]=data[i+2]=uint8_t(v);data[i+1]=data[i+3]=uint8_t(uint16_t(v)>>8);
+      tonePhase=(tonePhase+440)%SAMPLE_RATE;--toneRemaining;
+    }
+  }else if(audioPlaying&&!audioPaused&&ring){
+    size_t take=min(size_t(len)&~size_t(3),queued);
+    size_t a=min(take,RING_SIZE-tail);
+    memcpy(data,ring+tail,a);memcpy(data+a,ring,take-a);
+    tail=(tail+take)%RING_SIZE;queued-=take;
+  }
+  portEXIT_CRITICAL(&mux);
+  return len;
+}
+static bool initBluetooth(){
+  if(enabled)return true;
+  if(initAttempted)return false;
+  initAttempted=true;
+  if(!btStart()||esp_bluedroid_init()!=ESP_OK||esp_bluedroid_enable()!=ESP_OK){
+    portENTER_CRITICAL(&mux);setStatus("Bluetooth init failed; reboot");portEXIT_CRITICAL(&mux);return false;
+  }
+  portENTER_CRITICAL(&mux);enabled=true;setStatus("Starting audio profile...");portEXIT_CRITICAL(&mux);
+  uint8_t cap=ESP_BT_IO_CAP_NONE;
+  esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE,&cap,sizeof(cap));
+  esp_bt_dev_set_device_name("Sunset OS");
+  esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE,ESP_BT_NON_DISCOVERABLE);
+  if(esp_bt_gap_register_callback(gapCallback)!=ESP_OK||
+     esp_a2d_register_callback(a2dpCallback)!=ESP_OK||
+     esp_a2d_source_init()!=ESP_OK||
+     esp_a2d_source_register_data_callback(pcmCallback)!=ESP_OK){
+    portENTER_CRITICAL(&mux);setStatus("A2DP init failed; reboot");portEXIT_CRITICAL(&mux);return false;
+  }
+  Serial.printf("Bluetooth: init requested, heap %u\n",ESP.getFreeHeap());
+  return true;
+}
+static void beginScan(){
+  portENTER_CRITICAL(&mux);
+  if(!ready||scanning||connecting||connected){portEXIT_CRITICAL(&mux);return;}
+  count=0;scanning=true;setStatus("Scanning - pairing mode");
+  portEXIT_CRITICAL(&mux);
+  if(esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY,8,0)!=ESP_OK){
+    portENTER_CRITICAL(&mux);scanning=false;setStatus("Scan failed; tap Scan");portEXIT_CRITICAL(&mux);
+  }
+}
+bool scanWhenReady=false;
+}
+
+BluetoothView bluetoothView(){
+  BluetoothView v{};
+  portENTER_CRITICAL(&mux);
+  v.enabled=enabled;v.ready=ready;v.scanning=scanning;v.connecting=connecting;v.connected=connected;v.streaming=streaming;
+  v.audioPlaying=audioPlaying;v.audioPaused=audioPaused;v.count=count;memcpy(v.status,status,sizeof(status));
+  portEXIT_CRITICAL(&mux);return v;
+}
+bool bluetoothDevice(uint8_t i,HeadphoneDevice &out){
+  portENTER_CRITICAL(&mux);bool ok=i<count;if(ok)out=devices[i];portEXIT_CRITICAL(&mux);return ok;
+}
+void bluetoothScan(){
+  if(!initBluetooth())return;
+  if(!bluetoothView().ready)scanWhenReady=true;else beginScan();
+}
+void bluetoothConnect(uint8_t index){
+  portENTER_CRITICAL(&mux);
+  if(index>=count||connected||connecting||pendingConnect||!ready){portEXIT_CRITICAL(&mux);return;}
+  memcpy(selected,devices[index].address,6);pendingConnect=true;connecting=true;connectStarted=0;
+  bool cancel=scanning;setStatus("Connecting...");
+  portEXIT_CRITICAL(&mux);
+  if(cancel)esp_bt_gap_cancel_discovery();
+}
+void bluetoothDisconnect(){
+  bluetoothCloseAudio();
+  auto view=bluetoothView();
+  if(view.connected||view.connecting){
+    portENTER_CRITICAL(&mux);pendingConnect=false;setStatus("Disconnecting...");portEXIT_CRITICAL(&mux);
+    esp_a2d_source_disconnect(selected);
+  }
+}
+void bluetoothTestTone(){
+  if(!bluetoothView().connected)return;
+  bluetoothCloseAudio();
+  portENTER_CRITICAL(&mux);toneRemaining=SAMPLE_RATE*2;tonePhase=0;portEXIT_CRITICAL(&mux);
+}
+void bluetoothCloseAudio(){
+  portENTER_CRITICAL(&mux);
+  audioPlaying=false;audioPaused=false;atEnd=false;head=tail=queued=0;
+  uint8_t *old=ring;ring=nullptr;toneRemaining=0;
+  portEXIT_CRITICAL(&mux);
+  if(audioFile)audioFile.close();
+  free(old);
+}
+bool bluetoothOpenAudio(const String &path){
+  bluetoothCloseAudio();
+  if(!bluetoothView().connected||!sdReady)return false;
+  audioFile=SD.open(path);
+  if(!audioFile||audioFile.isDirectory()||audioFile.size()<4||audioFile.size()%4){if(audioFile)audioFile.close();return false;}
+  uint8_t *p=(uint8_t*)malloc(RING_SIZE);
+  if(!p){audioFile.close();return false;}
+  portENTER_CRITICAL(&mux);ring=p;audioPlaying=true;audioPaused=true;portEXIT_CRITICAL(&mux);
+  for(size_t i=0;i<RING_SIZE/2048;++i)bluetoothTick();
+  portENTER_CRITICAL(&mux);audioPaused=false;portEXIT_CRITICAL(&mux);
+  return true;
+}
+void bluetoothToggleAudio(){
+  portENTER_CRITICAL(&mux);if(audioPlaying)audioPaused=!audioPaused;portEXIT_CRITICAL(&mux);
+}
+void bluetoothTick(){
+  auto v=bluetoothView();
+  if(scanWhenReady&&v.ready){scanWhenReady=false;beginScan();}
+  bool doConnect=false;
+  portENTER_CRITICAL(&mux);
+  if(pendingConnect&&!scanning){pendingConnect=false;doConnect=true;}
+  portEXIT_CRITICAL(&mux);
+  if(doConnect){
+    connectStarted=millis();
+    if(esp_a2d_source_connect(selected)!=ESP_OK){
+      portENTER_CRITICAL(&mux);connecting=false;setStatus("Connect failed; scan again");portEXIT_CRITICAL(&mux);
+    }
+  }
+  if(v.connecting&&!v.scanning&&connectStarted&&millis()-connectStarted>30000){
+    esp_a2d_source_disconnect(selected);
+    connectStarted=0;portENTER_CRITICAL(&mux);connecting=false;pendingConnect=false;setStatus("Connection timed out");portEXIT_CRITICAL(&mux);
+  }
+  if(v.connected&&!v.streaming&&millis()-lastCheck>=1000){lastCheck=millis();esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);}
+  if(audioFile){
+    if(!v.connected||!v.audioPlaying){bluetoothCloseAudio();return;}
+    uint8_t tmp[2048];size_t space;
+    portENTER_CRITICAL(&mux);space=RING_SIZE-queued;portEXIT_CRITICAL(&mux);
+    if(!atEnd&&space>=sizeof(tmp)){
+      size_t n=audioFile.read(tmp,sizeof(tmp));n&=~size_t(3);
+      // Reduce amplitude to 25% before sending to headphones.
+      for(size_t i=0;i<n;i+=2){int16_t s=int16_t(uint16_t(tmp[i])|(uint16_t(tmp[i+1])<<8));s/=4;tmp[i]=uint8_t(s);tmp[i+1]=uint8_t(uint16_t(s)>>8);}
+      portENTER_CRITICAL(&mux);
+      if(ring&&audioPlaying){
+        size_t a=min(n,RING_SIZE-head);memcpy(ring+head,tmp,a);memcpy(ring,tmp+a,n-a);head=(head+n)%RING_SIZE;queued+=n;
+      }
+      portEXIT_CRITICAL(&mux);
+      if(n<sizeof(tmp))atEnd=true;
+    }
+    portENTER_CRITICAL(&mux);bool done=atEnd&&!queued;portEXIT_CRITICAL(&mux);
+    if(done)bluetoothCloseAudio();
+  }
+}
+#else
+BluetoothView bluetoothView(){BluetoothView v{};strcpy(v.status,"Classic Bluetooth unavailable");return v;}
+bool bluetoothDevice(uint8_t,HeadphoneDevice &){return false;}
+void bluetoothScan(){}
+void bluetoothConnect(uint8_t){}
+void bluetoothDisconnect(){}
+void bluetoothTestTone(){}
+void bluetoothTick(){}
+bool bluetoothOpenAudio(const String &){return false;}
+void bluetoothCloseAudio(){}
+void bluetoothToggleAudio(){}
+#endif

@@ -1,0 +1,20 @@
+#pragma once
+#include "board.hpp"
+
+struct HeadphoneDevice { uint8_t address[6]; char name[48]; };
+struct BluetoothView {
+  bool enabled, ready, scanning, connecting, connected, streaming;
+  bool audioPlaying, audioPaused;
+  uint8_t count;
+  char status[64];
+};
+BluetoothView bluetoothView();
+bool bluetoothDevice(uint8_t index, HeadphoneDevice &out);
+void bluetoothScan();
+void bluetoothConnect(uint8_t index);
+void bluetoothDisconnect();
+void bluetoothTestTone();
+void bluetoothTick();
+bool bluetoothOpenAudio(const String &path);
+void bluetoothCloseAudio();
+void bluetoothToggleAudio();

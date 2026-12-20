@@ -30,9 +30,8 @@ static int sourceWidth=320,sourceHeight=240;
 static constexpr uint32_t safeClock = CYD_40 ? 20000000 : 40000000;
 static const uint32_t videoClocks[] = {20000000, 26000000, 40000000, 80000000};
 static const char *speedLabels[] = {"20 MHz", "26 MHz", "40 MHz", "80 MHz"};
-static const char *modeLabels[] = {"Fit", "Native", "Compact", "Half", "Native+", "Parallel", "Turbo", "Turbo+", "Boost"};
-static constexpr uint8_t defaultVideoSpeed=2, experimentalVideoSpeed=3;
-static uint8_t videoMode=CYD_JPEGDEC?7:5, videoSpeed=defaultVideoSpeed;
+static constexpr uint8_t defaultVideoSpeed=3, experimentalVideoSpeed=3;
+static uint8_t videoMode=CYD_JPEGDEC?8:5, videoSpeed=defaultVideoSpeed;
 static uint16_t measuredFps=0;
 static uint32_t sampleStart=0, sampleFrames=0;
 struct ReadTiming { uint32_t index=0,seek=0,io=0,bytes=0; };
@@ -79,7 +78,7 @@ static void sampleFrame(uint32_t readTime,uint32_t waitTime,uint32_t drawTime,bo
     resetSample(false);
   }
 }
-const char *videoModeLabel(){return modeLabels[videoMode];}
+const char *videoModeLabel(){return videoMode==0?"Normal":videoMode==7||videoMode==4?"Middle":"Best";}
 const char *videoSpeedLabel(){return speedLabels[videoSpeed];}
 static void applyVideoClock(){
   uint32_t hz=videoClocks[videoSpeed];
@@ -98,12 +97,18 @@ static void clearVideoMargins(){
 }
 void cycleVideoMode(){
   drainPrefetch();
-  videoMode=(videoMode+1)%(CYD_JPEGDEC?9:6);if(!CYD_40&&videoMode==1)videoMode=2;estimatedDrawUs=50000;
+  // Keep the existing renderer paths, only simplify the user-facing choices.
+  if(videoMode==0)videoMode=CYD_JPEGDEC?7:4;
+  else if(videoMode==7||videoMode==4)videoMode=CYD_JPEGDEC?8:5;
+  else videoMode=0;
+  estimatedDrawUs=50000;
   resetSample(true);clearVideoMargins();redrawVideo();
 }
+void initVideoSettings(){videoSpeed=min(uint8_t(3),prefs.getUChar("lcdSpeed",defaultVideoSpeed));}
 void cycleVideoSpeed(){
   drainPrefetch();estimatedDrawUs=50000;
   videoSpeed=(videoSpeed+1)%(sizeof(videoClocks)/sizeof(videoClocks[0]));
+  prefs.putUChar("lcdSpeed",videoSpeed);
   if(file)applyVideoClock();
   Serial.printf("Video: LCD clock requested %s%s\n",videoSpeedLabel(),videoSpeed==experimentalVideoSpeed?" (experimental; BOOT/RESET to recover)":"");
   resetSample(true);redrawVideo();
@@ -234,8 +239,7 @@ void closeVideo() {
   free(frame); frame=nullptr; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
   indexCacheCount=0;droppedFrames=renderedFrames=0;mediaClock.start(0,15,millis(),false);
   playback=Playback::Idle; overlay=false; tft.clearClipRect();
-  // Do not carry the out-of-spec experimental clock into a new video.
-  if(videoSpeed==experimentalVideoSpeed)videoSpeed=defaultVideoSpeed;
+  // User-selected playback clock persists; menus still use the safe bus clock.
   tft.setDisplayClock(safeClock);setVideoPortrait(false);sourceWidth=320;sourceHeight=240;resetSample(true);
 }
 static void fail(const char *message) {

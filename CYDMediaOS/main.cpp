@@ -1,11 +1,12 @@
 #include <Arduino.h>
 #include "board.hpp"
 #include "video.hpp"
+#include "audio.hpp"
 #include "ui.hpp"
 #include <math.h>
 #include <vector>
 
-enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate };
+enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate, Bluetooth, Audio };
 static Screen screen = Screen::Home;
 static UiCanvas ui;
 static Screen playerReturn = Screen::Videos;
@@ -15,7 +16,10 @@ static bool cardChecked = false;
 static bool playerControls = false, scrubbing = false, resumeAfterScrub = false;
 static uint32_t scrubFrame=0, lastControlAction=0, lastTimelineDraw=0, lastScrubRead=0;
 static uint32_t lastClock = 0;
-static String folder = "/", currentVideo, notice;
+static String folder = "/", currentVideo, notice, currentAudio;
+static uint8_t btPage=0;
+static uint32_t lastBtDraw=0;
+static BluetoothView lastBtView{};
 struct Entry { String name, path; bool dir; };
 static std::vector<Entry> entries;
 static size_t page = 0;
@@ -46,12 +50,13 @@ static void header(const char *title) {
 static String shortName(const String &s, unsigned maxChars=30) {
   return s.length() <= maxChars ? s : s.substring(0,maxChars-3)+"...";
 }
+static bool isAudio(String s){s.toLowerCase();return s.endsWith(".pcm");}
 static bool isVideo(String s) { s.toLowerCase(); return s.endsWith(".mjpeg"); }
 static String parentFolder(const String &path) { int p=path.lastIndexOf('/'); return p<=0?String("/"):path.substring(0,p); }
 static int timeMinutes() { return (clockBaseMinutes + (millis()-clockBaseMs)/60000UL)%1440; }
 static String timeString() { int m=timeMinutes(); char buf[8]; snprintf(buf,sizeof(buf),"%02d:%02d",m/60,m%60); return String(buf); }
 static void drawHome() {
-  ui.fillScreen(BG); label("CYD OS",14,12,WHITE,2); label("0.1",108,17,MUTED);
+  ui.fillScreen(BG); label("Sunset OS",14,12,WHITE,2); label("0.2",129,17,MUTED);
   label(clockSet?timeString():"--:--",268,17,MUTED); ui.drawFastHLine(12,42,296,LINE);
   const char *titles[]={"Videos","Files","Clock","Calculator","Settings"};
   const char *icons[]={">","=","O","+","*"};
@@ -145,7 +150,7 @@ static void drawPlayerOverlay() {
   if(playback==Playback::Playing){ui.fillRect(153,214,4,16,BG);ui.fillRect(163,214,4,16,BG);}
   else ui.fillTriangle(155,213,155,231,169,222,BG);
   ui.fillRoundRect(198,207,42,30,7,CARD);ui.fillTriangle(209,214,209,230,224,222,WHITE);ui.fillRect(226,214,3,16,WHITE);
-  button(5,207,62,30,videoSpeedLabel(),CARD);drawPlayerFps();
+  center(videoSpeedLabel(),36,222,MUTED);drawPlayerFps();
 }
 static void hidePlayerOverlay(){playerControls=false;setVideoOverlay(false);}
 static bool indexingProgress(uint32_t at,uint32_t bytes){
@@ -179,11 +184,43 @@ static void calcKey(char k) {
   calcLeft=val;calcOp=k=='='?0:k;calcFresh=true;
 }
 static void drawSettings() {
-  header("Settings"); label("Brightness",13,59); button(13,76,45,38,"-"); button(262,76,45,38,"+");
-  ui.fillRoundRect(66,85,188,20,6,CARD); ui.fillRoundRect(66,85,max(5,int(brightness)*188/255),20,6,ACCENT);
-  button(13,123,294,36,"Calibrate touch"); button(13,166,142,36,"Retry SD card");
-  button(161,166,146,36,String(sdFastMode?"Fast SD":"Safe SD")+(sdReady?String(" (")+String(sdClockHz/1000000)+"M)":String("")));
-  center(CYD_40?"ESP32-32E / ST7796 / 4.0":CYD_ST7789?"ESP32-32E / ST7789":"ESP32-32E / ILI9341",160,218,MUTED);
+  header("Settings"); label("Brightness",13,53); button(13,68,45,30,"-"); button(262,68,45,30,"+");
+  ui.fillRoundRect(66,75,188,16,6,CARD); ui.fillRoundRect(66,75,max(5,int(brightness)*188/255),16,6,ACCENT);
+  button(13,105,142,32,"Calibrate touch");button(161,105,146,32,String("LCD: ")+videoSpeedLabel());
+  button(13,143,142,32,"Retry SD card");
+  button(161,143,146,32,String(sdFastMode?"Fast SD":"Safe SD")+(sdReady?String(" (")+String(sdClockHz/1000000)+"M)":String("")));
+  button(13,181,294,35,"Bluetooth headphones");
+}
+static void drawBluetooth(){
+  auto v=bluetoothView();header("Bluetooth");
+  center(shortName(String(v.status),46),160,56,ACCENT);
+  if(v.connected){
+    center("Bluetooth Classic audio",160,90,WHITE,1);
+    button(13,110,294,33,"Play test tone");
+    button(13,150,294,33,"Disconnect");
+    button(13,190,294,33,"Turn off (restart)");
+  }else{
+    button(13,68,142,27,v.scanning?"Scanning...":"Scan");
+    button(161,68,146,27,"Off (restart)");
+    if(v.count==0)center(v.scanning?"Put headphones in pairing mode":"Tap Scan to find headphones",160,131,MUTED);
+    for(uint8_t row=0;row<4;++row){
+      HeadphoneDevice d;if(!bluetoothDevice(btPage*4+row,d))break;
+      char mac[20];snprintf(mac,sizeof(mac),"%02X:%02X:%02X:%02X:%02X:%02X",d.address[0],d.address[1],d.address[2],d.address[3],d.address[4],d.address[5]);
+      button(13,99+row*27,294,25,shortName(d.name[0]?String(d.name):String(mac),40));
+    }
+    button(13,211,75,24,"Prev");button(232,211,75,24,"Next");
+    center(String(btPage+1)+"/"+String(max(1,(int(v.count)+3)/4)),160,223,MUTED);
+  }
+  lastBtView=v;lastBtDraw=millis();
+}
+static void drawAudio(){
+  header("Audio");auto v=bluetoothView();
+  center(shortName(currentAudio.substring(currentAudio.lastIndexOf('/')+1),40),160,77,WHITE);
+  center(v.audioPlaying?(v.audioPaused?"Paused":"Playing via Bluetooth"):"Stopped",160,110,ACCENT);
+  center("PCM / 44.1 kHz stereo",160,140,MUTED);
+  button(13,167,142,44,v.audioPlaying?(v.audioPaused?"Resume":"Pause"):"Replay");
+  button(161,167,146,44,"Stop");
+  lastBtView=v;lastBtDraw=millis();
 }
 static void drawCalibrate() {
   ui.fillScreen(BG); center("Touch the cross with your stylus",160,120,WHITE);
@@ -191,7 +228,9 @@ static void drawCalibrate() {
   int x=targetX[calStep],y=targetY[calStep]; ui.drawCircle(x,y,11,ACCENT); ui.drawFastHLine(x-16,y,33,ACCENT);ui.drawFastVLine(x,y-16,33,ACCENT);
 }
 static void changeScreen(Screen next) {
-  if(screen==Screen::Player && next!=Screen::Player)closeVideo(); screen=next;notice="";
+  if(screen==Screen::Player && next!=Screen::Player)closeVideo();
+  if(screen==Screen::Audio&&next!=Screen::Audio)bluetoothCloseAudio();
+  screen=next;notice="";
   switch(screen) {
     case Screen::Home:drawHome();break;
     case Screen::Videos:if(!cardChecked){cardChecked=true;mountCard();}folder="/videos";loadFolder();drawBrowser();break;
@@ -199,6 +238,8 @@ static void changeScreen(Screen next) {
     case Screen::Clock:drawClock();break;
     case Screen::Calculator:drawCalculator();break;
     case Screen::Settings:drawSettings();break;
+    case Screen::Bluetooth:btPage=0;drawBluetooth();break;
+    case Screen::Audio:drawAudio();break;
     case Screen::Calibrate:calStep=0;drawCalibrate();break;
     default:break;
   }
@@ -233,8 +274,7 @@ static void onTap(int x,int y) {
       scrubbing=true;resumeAfterScrub=playback==Playback::Playing;setPaused(true);scrubFrame=uint64_t(constrain(x,16,304)-16)*totalFrames/288;drawPlayerOverlay();return;
     }
     if(y>=204){
-      if(x<70&&playback!=Playback::Error){cycleVideoSpeed();drawPlayerOverlay();}
-      else if(x>=70&&x<=130)stepVideo(-1);
+      if(x>=70&&x<=130)stepVideo(-1);
       else if(x>=131&&x<=189){
         if(playback==Playback::Playing)setPaused(true);
         else if(playback==Playback::Paused)setPaused(false);
@@ -245,19 +285,52 @@ static void onTap(int x,int y) {
     }else if(y>=34&&y<160&&(playback==Playback::Playing||playback==Playback::Paused))hidePlayerOverlay();
     return;
   }
-  if(screen!=Screen::Home&&y<43&&x<51){changeScreen(Screen::Home);return;}
+  if(screen!=Screen::Home&&y<43&&x<51){
+    if(screen==Screen::Bluetooth)changeScreen(Screen::Settings);
+    else if(screen==Screen::Audio){bluetoothCloseAudio();screen=Screen::Files;drawBrowser();}
+    else changeScreen(Screen::Home);
+    return;
+  }
   if(screen==Screen::Home) { if(x<12||y<53||y>=219)return; int col=(x-12)/100,row=(y-53)/88; if(col>2||row>1)return;
     const Screen apps[]={Screen::Videos,Screen::Files,Screen::Clock,Screen::Calculator,Screen::Settings};int i=row*3+col;if(i<5)changeScreen(apps[i]);return; }
   if(screen==Screen::Files||screen==Screen::Videos) {
     if(y<43&&x>=260){cardChecked=true;mountCard();loadFolder();drawBrowser();return;}
     if(y>=204){if(x<80){if(folder!="/"){folder=parentFolder(folder);loadFolder();}}else if(x<150&&page>0)--page;else if(x>=170&&x<235&&(page+1)*4<entries.size())++page;notice="";drawBrowser();return;}
     if(y>=67&&y<199){size_t index=page*4+(y-67)/33;if(index>=entries.size())return; Entry e=entries[index];
-      if(e.dir){folder=e.path;loadFolder();drawBrowser();}else if(isVideo(e.name)){playSelected(e.path);}else{notice="Only .mjpeg playback in v0.1";drawBrowser();}}return;
+      if(e.dir){folder=e.path;loadFolder();drawBrowser();}else if(isVideo(e.name)){playSelected(e.path);}
+      else if(isAudio(e.name)){
+        if(!bluetoothView().connected){notice="Connect headphones in Settings";drawBrowser();}
+        else if(bluetoothOpenAudio(e.path)){currentAudio=e.path;changeScreen(Screen::Audio);}
+        else{notice="Audio open failed";drawBrowser();}
+      }else{notice="Supported media: .mjpeg and .pcm";drawBrowser();}}return;
   }
   if(screen==Screen::Clock&&y>=158&&y<200) {int offset=x<87?60:x<163?-60:x<238?1:-1;clockBaseMinutes=(timeMinutes()+offset+1440)%1440;clockBaseMs=millis();clockSet=true;prefs.putInt("clock",clockBaseMinutes);drawClock();return;}
   if(screen==Screen::Calculator&&x>=10&&x<314&&y>=95&&y<235){int r=(y-95)/35,c=(x-10)/76;if(r<4&&c<4){calcKey(keys[r][c][0]);drawCalculator();}return;}
-  if(screen==Screen::Settings) {if(y>=76&&y<114){if(x<60)setBrightness(max(25,int(brightness)-25));else if(x>260)setBrightness(min(255,int(brightness)+25));drawSettings();}
-    else if(y>=123&&y<159)changeScreen(Screen::Calibrate);else if(y>=166&&y<202){if(x>=161)sdFastMode=!sdFastMode;cardChecked=true;mountCard();drawSettings();}return;}
+  if(screen==Screen::Settings){
+    if(y>=68&&y<98){if(x<60)setBrightness(max(25,int(brightness)-25));else if(x>260)setBrightness(min(255,int(brightness)+25));drawSettings();}
+    else if(y>=105&&y<137){if(x<156)changeScreen(Screen::Calibrate);else{cycleVideoSpeed();drawSettings();}}
+    else if(y>=143&&y<175){if(x>=161)sdFastMode=!sdFastMode;cardChecked=true;mountCard();drawSettings();}
+    else if(y>=181&&y<216)changeScreen(Screen::Bluetooth);
+    return;
+  }
+  if(screen==Screen::Bluetooth){
+    auto v=bluetoothView();
+    if(v.connected){
+      if(y>=110&&y<143)bluetoothTestTone();
+      else if(y>=150&&y<183)bluetoothDisconnect();
+      else if(y>=190&&y<223)ESP.restart();
+    }else{
+      if(y>=68&&y<95){if(x<156){btPage=0;bluetoothScan();}else ESP.restart();}
+      else if(y>=99&&y<207)bluetoothConnect(btPage*4+(y-99)/27);
+      else if(y>=211){if(x<90&&btPage>0)--btPage;else if(x>230&&(btPage+1)*4<v.count)++btPage;}
+    }
+    drawBluetooth();return;
+  }
+  if(screen==Screen::Audio&&y>=167&&y<211){
+    if(x<156){if(bluetoothView().audioPlaying)bluetoothToggleAudio();else bluetoothOpenAudio(currentAudio);}
+    else bluetoothCloseAudio();
+    drawAudio();return;
+  }
 }
 static int extrapolate(int raw0,int raw1,int p0,int p1,int edge) { return raw0+(raw1-raw0)*(edge-p0)/(p1-p0); }
 static void calibrationTap(const RawTouch &raw) {
@@ -271,7 +344,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);changeScreen(Screen::Home);
 }
 void setup() {
-  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.17 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
+  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.2.0 booting");initBoard();initVideoSettings();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
   tft.initSharedTouch();
@@ -284,6 +357,14 @@ void setup() {
   Serial.printf("CYD OS ready: %u free heap\n",ESP.getFreeHeap());
 }
 void loop() {
+  bluetoothTick();
+  if((screen==Screen::Bluetooth||screen==Screen::Audio)&&millis()-lastBtDraw>=500){
+    auto v=bluetoothView();
+    bool changed=v.count!=lastBtView.count||v.scanning!=lastBtView.scanning||v.connected!=lastBtView.connected||
+      v.audioPlaying!=lastBtView.audioPlaying||v.audioPaused!=lastBtView.audioPaused||strcmp(v.status,lastBtView.status);
+    lastBtDraw=millis();
+    if(changed){if(screen==Screen::Bluetooth)drawBluetooth();else drawAudio();}
+  }
   bool boot=digitalRead(0)==LOW;if(boot&&!bootDown){if(screen==Screen::Calibrate)changeScreen(Screen::Home);else if(screen==Screen::Home)changeScreen(Screen::Calibrate);else changeScreen(Screen::Home);}bootDown=boot;
   RawTouch raw;bool physicalDown=digitalRead(36)==LOW;
   if(physicalDown&&!touchDown&&readRawTouch(raw)) {touchDown=true;if(screen==Screen::Calibrate)calibrationTap(raw);else {int x,y;mapTouch(raw,x,y);Serial.printf("Touch: raw %d, %d -> %d, %d\n",raw.a,raw.b,x,y);onTap(x,y);}}
