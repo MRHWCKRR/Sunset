@@ -26,6 +26,11 @@
 #ifndef CYD_VIDEO_PREFETCH
 #define CYD_VIDEO_PREFETCH 1
 #endif
+// Install JPEGDEC by Larry Bank in Arduino Library Manager for Turbo mode.
+// Set to 0 to compile the previous decoder without that dependency.
+#ifndef CYD_JPEGDEC
+#define CYD_JPEGDEC 1
+#endif
 
 #if CYD_40
 // The LCD already owns SPI2 and configured all three bus pins. The stock
