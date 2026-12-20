@@ -95,17 +95,37 @@ static String mediaTime(uint32_t frames) {
   return String(buf);
 }
 static uint32_t shownFrame(){return scrubbing?scrubFrame:videoPositionFrame();}
-static void drawPlayerTimeline(){
-  ui.fillRect(0,160,320,46,BG);
-  uint32_t at=shownFrame(); int x=16;
-  if(totalFrames)x+=int(uint64_t(min(at,totalFrames))*288/totalFrames);
+static int timelineX=-1;
+static uint32_t timelineSeconds=UINT32_MAX;
+static bool timelineScrubbing=false;
+static void drawTimelineBar(int x){
   ui.fillRoundRect(16,181,288,5,2,LINE);
   if(totalFrames){if(x>16)ui.fillRoundRect(16,181,x-16,5,2,ACCENT);ui.fillCircle(x,183,scrubbing?6:4,WHITE);}
+}
+static void drawPlayerTimeline(bool full=true){
+  uint32_t at=shownFrame(),seconds=at/videoFps;int x=16;
+  if(totalFrames)x+=int(uint64_t(min(at,totalFrames))*288/totalFrames);
+  full=full||timelineX<0||timelineScrubbing!=scrubbing;
+  if(full){ui.fillRect(0,160,320,46,BG);drawTimelineBar(x);}
+  else if(x!=timelineX&&totalFrames){
+    // The old code erased the entire bottom timeline every 300 ms, then
+    // repainted the bar/text. Only restore the pixels around the moved dot.
+    int left=max(0,min(timelineX,x)-9),right=min(320,max(timelineX,x)+10);
+    ui.setClipRect(left,176,right-left,15);ui.fillRect(left,176,right-left,15,BG);
+    drawTimelineBar(x);ui.clearClipRect();
+  }
+  if(full||(scrubbing&&(x!=timelineX||seconds!=timelineSeconds))){
+    if(!full&&scrubbing){int old=constrain(timelineX,38,282);int tx=constrain(x,38,282);int left=min(old,tx)-35,right=max(old,tx)+35;ui.fillRect(left,162,right-left,16,BG);}
   if(scrubbing){int tx=constrain(x,38,282);ui.fillRoundRect(tx-35,162,70,16,4,CARD);center(mediaTime(scrubFrame),tx,170,WHITE);}
   else if(playback==Playback::Error)center(shortName(String(videoError),38),160,170,WHITE);
   else if(!canSeekVideo())center("Seeking unavailable",160,170,MUTED);
-  label(mediaTime(at),16,192,MUTED);String end=totalFrames?mediaTime(totalFrames):String("--:--");
-  ui.setTextDatum(lgfx::textdatum_t::top_right);ui.setTextColor(MUTED);ui.setTextSize(1);ui.drawString(end.c_str(),304,192);
+  }
+  if(full||seconds!=timelineSeconds){
+    if(!full&&seconds<timelineSeconds)ui.fillRect(16,192,126,14,BG);
+    ui.setTextDatum(lgfx::textdatum_t::top_left);ui.setTextColor(MUTED,BG);ui.setTextSize(1);ui.drawString(mediaTime(at).c_str(),16,192);
+  }
+  if(full){String end=totalFrames?mediaTime(totalFrames):String("--:--");ui.setTextDatum(lgfx::textdatum_t::top_right);ui.setTextColor(MUTED,BG);ui.setTextSize(1);ui.drawString(end.c_str(),304,192);}
+  timelineX=x;timelineSeconds=seconds;timelineScrubbing=scrubbing;
   lastTimelineDraw=millis();
 }
 static void drawPlayerFps(){
@@ -201,7 +221,7 @@ static void stepVideo(int direction){
 }
 static void updateScrub(int x){
   uint32_t next=uint64_t(constrain(x,16,304)-16)*totalFrames/288;
-  if(scrubFrame!=next){scrubFrame=next;drawPlayerTimeline();}
+  if(scrubFrame!=next){scrubFrame=next;drawPlayerTimeline(false);}
 }
 static void onTap(int x,int y) {
   if(screen==Screen::Player) {
@@ -251,7 +271,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);changeScreen(Screen::Home);
 }
 void setup() {
-  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.13 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
+  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.14 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
   tft.initSharedTouch();
@@ -271,7 +291,7 @@ void loop() {
   if(!physicalDown){touchDown=false;if(screen==Screen::Player&&scrubbing){scrubbing=false;seekVideo(scrubFrame,resumeAfterScrub);lastControlAction=millis();drawPlayerOverlay();}}
   if(screen==Screen::Player){
     if(playback==Playback::Playing){tickVideo();if(playback==Playback::Ended||playback==Playback::Error){lastControlAction=millis();drawPlayerOverlay();}}
-    if(playerControls&&!scrubbing && playback==Playback::Playing){if(millis()-lastControlAction>=4500)hidePlayerOverlay();else if(millis()-lastTimelineDraw>=300)drawPlayerTimeline();}
+    if(playerControls&&!scrubbing && playback==Playback::Playing){if(millis()-lastControlAction>=4500)hidePlayerOverlay();else if(millis()-lastTimelineDraw>=300)drawPlayerTimeline(false);}
   }
   if((screen==Screen::Clock||screen==Screen::Home)&&millis()-lastClock>1000){lastClock=millis();static int lastMinute=-1;int m=timeMinutes();if(m!=lastMinute){lastMinute=m;if(screen==Screen::Clock)drawClock();else drawHome();}}
   delay(screen==Screen::Player&&playback==Playback::Playing?1:3);

@@ -36,6 +36,9 @@ static uint16_t measuredFps=0;
 static uint32_t sampleStart=0, sampleFrames=0;
 struct ReadTiming { uint32_t index=0,seek=0,io=0; };
 static uint64_t readUs=0, waitUs=0, drawUs=0, jpegBytes=0,indexUs=0,seekUs=0,ioUs=0;
+static uint64_t stripWaitUs=0,stripSubmitUs=0,stripCpuUs=0;
+static uint32_t stripSamples=0;
+static StripTiming latestStripTiming;
 static uint32_t prefetchedSamples=0, estimatedDrawUs=50000;
 static bool stripFailed=false;
 static uint8_t *prefetchBuffer=nullptr;
@@ -52,21 +55,34 @@ static VideoRect videoRect(){
   if(videoMode==1||videoMode>=4||!CYD_40)return {(tft.width()-320)/2,(tft.height()-240)/2,320,240,1.0f};
   return {26,0,427,320,4.0f/3.0f};
 }
-static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=waitUs=drawUs=jpegBytes=indexUs=seekUs=ioUs=0;prefetchedSamples=0;if(clear)measuredFps=0;}
+static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=waitUs=drawUs=jpegBytes=indexUs=seekUs=ioUs=stripWaitUs=stripSubmitUs=stripCpuUs=0;prefetchedSamples=stripSamples=0;if(clear)measuredFps=0;}
 static void sampleFrame(uint32_t readTime,uint32_t waitTime,uint32_t drawTime,bool prefetched,const ReadTiming &timing){
   // Overlay clipping renders fewer pixels; report only unobscured playback.
   if(overlay)return;
   ++sampleFrames;readUs+=readTime;waitUs+=waitTime;drawUs+=drawTime;jpegBytes+=lastLen;if(prefetched)++prefetchedSamples;
   indexUs+=timing.index;seekUs+=timing.seek;ioUs+=timing.io;
+  if(latestStripTiming.valid){
+    ++stripSamples;stripWaitUs+=latestStripTiming.dmaWait;stripSubmitUs+=latestStripTiming.submit;
+    uint32_t spent=latestStripTiming.dmaWait+latestStripTiming.submit;
+    stripCpuUs+=drawTime>spent?drawTime-spent:0;
+  }
   uint32_t elapsed=millis()-sampleStart;
   if(elapsed>=2000){
     measuredFps=uint16_t(uint64_t(sampleFrames)*10000/elapsed);
     Serial.printf("PERF: %s %s %u.%u FPS | read %u us (index %u seek %u IO %u) | wait %u us | decode+LCD %u us | JPEG %u bytes | prefetch %u/%u | SD %u MHz | %s\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,(unsigned)(readUs/sampleFrames),(unsigned)(indexUs/sampleFrames),(unsigned)(seekUs/sampleFrames),(unsigned)(ioUs/sampleFrames),(unsigned)(waitUs/sampleFrames),(unsigned)(drawUs/sampleFrames),(unsigned)(jpegBytes/sampleFrames),(unsigned)prefetchedSamples,(unsigned)sampleFrames,sdClockHz/1000000,indexedVideo?"indexed":"legacy");
+    if(stripSamples)Serial.printf("STRIP: %u MHz | CPU+other %u us | DMA wait %u us | submit %u us | %u/%u frames\n",videoClocks[videoSpeed]/1000000,(unsigned)(stripCpuUs/stripSamples),(unsigned)(stripWaitUs/stripSamples),(unsigned)(stripSubmitUs/stripSamples),(unsigned)stripSamples,(unsigned)sampleFrames);
     resetSample(false);
   }
 }
 const char *videoModeLabel(){return modeLabels[videoMode];}
 const char *videoSpeedLabel(){return speedLabels[videoSpeed];}
+static void applyVideoClock(){
+  uint32_t hz=videoClocks[videoSpeed];
+  // UI and clipped overlay rendering stay at <=40 MHz even if full-frame
+  // playback uses 80 MHz. Publish the selected video clock, not UI speed.
+  if(overlay&&hz>40000000)hz=40000000;
+  tft.waitDMA();tft.setDisplayClock(hz);
+}
 uint16_t videoRenderedFpsTenths(){return measuredFps;}
 static void clearVideoMargins(){
   VideoRect r=videoRect();tft.clearClipRect();
@@ -83,7 +99,7 @@ void cycleVideoMode(){
 void cycleVideoSpeed(){
   drainPrefetch();estimatedDrawUs=50000;
   videoSpeed=(videoSpeed+1)%(sizeof(videoClocks)/sizeof(videoClocks[0]));
-  if(file){tft.waitDMA();tft.setDisplayClock(videoClocks[videoSpeed]);}
+  if(file)applyVideoClock();
   Serial.printf("Video: LCD clock requested %s%s\n",videoSpeedLabel(),videoSpeed==experimentalVideoSpeed?" (experimental; BOOT/RESET to recover)":"");
   resetSample(true);redrawVideo();
 }
@@ -284,6 +300,7 @@ bool openVideo(const String &path,IndexProgress progress) {
   tft.setDisplayClock(videoClocks[videoSpeed]);tft.fillScreen(TFT_BLACK);mediaClock.start(0,videoFps,millis());lastTimingLog=millis();resetSample(true);playback=Playback::Playing;return true;
 }
 bool redrawVideo() {
+  latestStripTiming=StripTiming{};
   if(!frame||!lastLen)return false;
   if(overlay) {
     int top=tft.height()*34/240, bottom=tft.height()*160/240;
@@ -293,7 +310,7 @@ bool redrawVideo() {
   // Only full, unclipped Native+ frames use strip DMA; normal Native and
   // the overlay use the tested original renderer for comparison and safety.
   if(videoMode>=4&&!overlay&&!stripFailed){
-    if(drawNativeStrips(frame,lastLen,r.x,r.y))return true;
+    if(drawNativeStrips(frame,lastLen,r.x,r.y,latestStripTiming))return true;
     stripFailed=true;releaseVideoStrips();Serial.println("Video: Native+ unavailable; using original JPEG renderer");
   }
   bool ok=tft.drawJpg(frame,lastLen,r.x,r.y,r.w,r.h,0,0,r.scale,r.scale);
@@ -303,7 +320,8 @@ void setVideoOverlay(bool visible) {
   if(overlay==visible)return;
   drainPrefetch();
   overlay=visible;
-  if(!visible){clearVideoMargins();redrawVideo();resetSample(false);}
+  if(visible){if(file)applyVideoClock();}
+  else{clearVideoMargins();if(file)applyVideoClock();redrawVideo();resetSample(false);}
 }
 void setPaused(bool paused) {
   if(paused&&playback==Playback::Playing){mediaClock.pause(millis());drainPrefetch();playback=Playback::Paused;}

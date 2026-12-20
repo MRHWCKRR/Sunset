@@ -12,6 +12,7 @@ struct Job {
   size_t length, pos;
   int x,y;
   uint32_t nextX=0,nextY=0,rows=0,slot=0;
+  StripTiming timing;
 };
 uint32_t readJpeg(void *opaque,uint8_t *dst,uint32_t n){
   auto &j=*static_cast<Job*>(opaque);
@@ -39,8 +40,10 @@ uint32_t outputJpeg(void *opaque,void *pixels,JRECT *r){
   if(j.nextX==WIDTH){
     // Previous strip can transmit while this buffer is filled. Never reuse
     // its memory until the previous transfer completes.
-    tft.waitDMA();
+    uint32_t begin=micros();tft.waitDMA();j.timing.dmaWait+=micros()-begin;
+    begin=micros();
     tft.pushImageDMA(j.x,j.y+j.nextY,WIDTH,h,reinterpret_cast<const lgfx::swap565_t*>(strip));
+    j.timing.submit+=micros()-begin;
     j.nextY+=h;j.nextX=0;j.slot^=1;
   }
   return 1;
@@ -52,7 +55,8 @@ void releaseVideoStrips(){
   if(pool){free(pool);pool=nullptr;}
 }
 
-bool drawNativeStrips(const uint8_t *jpeg,size_t length,int x,int y){
+bool drawNativeStrips(const uint8_t *jpeg,size_t length,int x,int y,StripTiming &timing){
+  timing=StripTiming{};
   if(!jpeg||!length)return false;
   if(!buffers)buffers=static_cast<uint16_t*>(heap_caps_malloc(PIXELS*2*sizeof(uint16_t),MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
   if(!pool)pool=static_cast<uint8_t*>(malloc(3900));
@@ -62,7 +66,8 @@ bool drawNativeStrips(const uint8_t *jpeg,size_t length,int x,int y){
   if(lgfx_jd_prepare(&decoder,readJpeg,pool,3900,&j)!=JDR_OK||decoder.width!=WIDTH||decoder.height!=HEIGHT)return false;
   tft.startWrite();
   auto result=lgfx_jd_decomp(&decoder,outputJpeg,0);
-  tft.waitDMA();
+  uint32_t begin=micros();tft.waitDMA();j.timing.dmaWait+=micros()-begin;
   tft.endWrite();
-  return result==JDR_OK&&j.nextY==HEIGHT&&j.nextX==0;
+  j.timing.valid=result==JDR_OK&&j.nextY==HEIGHT&&j.nextX==0;
+  timing=j.timing;return timing.valid;
 }

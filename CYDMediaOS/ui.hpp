@@ -7,6 +7,8 @@ class UiCanvas {
   static int sx(int x) { return x * (CYD_40 ? 480 : 320) / 320; }
   static int sy(int y) { return y * (CYD_40 ? 320 : 240) / 240; }
 public:
+  void setClipRect(int x,int y,int w,int h) { tft.setClipRect(sx(x),sy(y),sx(x+w)-sx(x),sy(y+h)-sy(y)); }
+  void clearClipRect() { tft.clearClipRect(); }
   void fillScreen(uint16_t c) { tft.fillScreen(c); }
   void fillRect(int x,int y,int w,int h,uint16_t c) { tft.fillRect(sx(x),sy(y),sx(x+w)-sx(x),sy(y+h)-sy(y),c); }
   void fillRoundRect(int x,int y,int w,int h,int r,uint16_t c) { tft.fillRoundRect(sx(x),sy(y),sx(x+w)-sx(x),sy(y+h)-sy(y),sy(r),c); }
@@ -17,6 +19,7 @@ public:
   void drawFastVLine(int x,int y,int h,uint16_t c) { tft.drawFastVLine(sx(x),sy(y),sy(y+h)-sy(y),c); }
   void setTextDatum(lgfx::textdatum_t datum) { tft.setTextDatum(datum); }
   void setTextColor(uint16_t c) { tft.setTextColor(c); }
+  void setTextColor(uint16_t c,uint16_t bg) { tft.setTextColor(c,bg); }
   void setTextSize(float s) { tft.setTextSize(s*(CYD_40?1.5f:1.0f),s*(CYD_40?1.333333f:1.0f)); }
   void drawString(const char* s,int x,int y) { tft.drawString(s,sx(x),sy(y)); }
 };
