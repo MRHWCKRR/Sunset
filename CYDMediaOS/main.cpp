@@ -2,6 +2,7 @@
 #include "board.hpp"
 #include "video.hpp"
 #include "audio.hpp"
+#include "version.hpp"
 #include "ui.hpp"
 #include <math.h>
 #include <vector>
@@ -56,7 +57,7 @@ static String parentFolder(const String &path) { int p=path.lastIndexOf('/'); re
 static int timeMinutes() { return (clockBaseMinutes + (millis()-clockBaseMs)/60000UL)%1440; }
 static String timeString() { int m=timeMinutes(); char buf[8]; snprintf(buf,sizeof(buf),"%02d:%02d",m/60,m%60); return String(buf); }
 static void drawHome() {
-  ui.fillScreen(BG); label("Sunset OS",14,12,WHITE,2); label("0.2",129,17,MUTED);
+  ui.fillScreen(BG); label("Sunset",14,12,WHITE,2); label(SUNSET_VERSION,94,17,MUTED);
   label(clockSet?timeString():"--:--",268,17,MUTED); ui.drawFastHLine(12,42,296,LINE);
   const char *titles[]={"Videos","Files","Clock","Calculator","Settings"};
   const char *icons[]={">","=","O","+","*"};
@@ -344,7 +345,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);changeScreen(Screen::Home);
 }
 void setup() {
-  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.2.0 booting");initBoard();initVideoSettings();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
+  Serial.begin(115200);delay(100);Serial.println("Sunset OS " SUNSET_VERSION " booting");initBoard();initVideoSettings();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
   tft.initSharedTouch();
