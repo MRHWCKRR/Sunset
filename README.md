@@ -2,7 +2,7 @@
 
 An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320×480 panel (480×320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
 
-**Build status:** The owner confirmed v0.1.4 display/touch, v0.1.5 SD mounting, and v0.1.6 video/overlay playback work on their 4-inch board. v0.1.7 changes playback to a real-time media clock, skips overdue JPEG frames, caches seek index entries, and keeps pause/seek time independent of decoding time. The nine Python converter tests pass. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and timing verification on the device.
+**Build status:** The owner confirmed v0.1.4 display/touch, v0.1.5 SD mounting, and v0.1.6 video/overlay playback work on their 4-inch board. v0.1.7 real-time playback is also confirmed working by the owner. v0.1.8 adds selectable playback sizes, experimental LCD SPI speeds and actual delivered frame-rate measurements. The nine Python converter tests pass. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and timing verification on the device.
 
 ## What is included
 
@@ -37,6 +37,17 @@ While watching, tap the video to show the controls without pausing it. Tap the v
 
 Playback follows elapsed wall-clock time instead of waiting for every frame to render. When rendering falls behind, the player skips overdue frames so playback stays near the original duration. This trades smoothness for correct timing; 15 fps with smaller files can help on slower SD cards. Indexed media can jump directly to the current frame, while legacy files may need to read and discard intervening frames and can still lag if SD throughput is insufficient. Pause freezes the clock, and scrubbing re-anchors it. Serial timing counters show rendered and skipped frames every five seconds.
 
+### Performance playback (4-inch board)
+
+Use a 24 FPS converted video with its matching .fps and .idx files. The player overlay has:
+- Top-right **Fit / Native / Compact**: cycle from 427x320 (default), to 320x240 (no upscaling), to 240x180.
+- Bottom-left **20 / 26 / 40 MHz**: choose the requested LCD SPI speed. 20 MHz is the known-good default; higher speeds are experimental. The actual divider may round the requested frequency.
+- Bottom-right: measured full-frame output FPS versus source FPS. Hide the overlay, let playback run for at least 5 seconds, then show the controls to read the last measured rate. The clipped overlay is intentionally excluded from the measurement. Serial Monitor also reports the measured rate and skipped-frame counters.
+
+Try Native at 40 MHz, then Compact if actual FPS is still below 24. At 40 MHz the ideal RGB565 pixel-transfer ceilings are approximately 18.3, 32.6 and 57.9 FPS respectively, before JPEG decoding, SD reads and transfer overhead. 24 FPS is not guaranteed. Tearing may be reduced by faster updates but cannot be guaranteed eliminated without panel scan synchronization.
+
+The LCD boots and menus run at the original safe clock; playback choices are retained only until reset. If higher speeds cause visual glitches or touch problems, press RESET, then use a lower speed. The known-good display, shared touch, SD initialization and non-DMA configuration are unchanged. Existing converted files are compatible.
+
 The .idx file enables immediate frame-accurate seeking and duration. Old two-file media can still play: when opening, the device scans JPEG boundaries to build a sparse seek table in up to 8 KiB of RAM. This can take a while for long videos; hold BOOT during the scan to skip it and play without scrubbing. No index is written to the card. For instant opening of long videos, use the updated Desktop converter. The physical BOOT button otherwise returns home.
 
 Index format: little-endian CYI1 (4 ASCII bytes), source file length (uint32), FPS (uint32), frame count (uint32), then one uint32 byte offset per frame. Keep the .idx with its matching video and FPS sidecar. The player checks the header, file size, first/last offsets and target offset before seeking.
@@ -68,3 +79,4 @@ The synthetic conversion test requires FFmpeg on PATH. A standalone C++ clock re
 ## SD card troubleshooting
 
 Open the Serial Monitor at 115200, open Videos, and tap Retry. A CMD0 response of 0x01 means the card responded independently of its filesystem. 0xFF means no response was observed; 0x00 or other values can indicate a bus or card communication issue. The firmware tries 8, 4 and 1 MHz, never formats the card, and prints the successful rate and capacity if mounted. Lower rates may limit video playback. If mounting fails, send the complete SD log.
+

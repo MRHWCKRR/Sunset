@@ -108,17 +108,24 @@ static void drawPlayerTimeline(){
   ui.setTextDatum(lgfx::textdatum_t::top_right);ui.setTextColor(MUTED);ui.setTextSize(1);ui.drawString(end.c_str(),304,192);
   lastTimelineDraw=millis();
 }
+static void drawPlayerFps(){
+  ui.fillRect(253,207,67,30,BG);
+  uint16_t fps=videoRenderedFpsTenths();
+  String value=fps?String(fps/10)+"."+String(fps%10)+" FPS":String("-- FPS");
+  center(value,286,215,WHITE);center(String("of ")+String(videoFps),286,230,MUTED);
+}
 static void drawPlayerOverlay() {
   playerControls=true;setVideoOverlay(true);
   ui.fillRect(0,0,320,34,BG);button(6,4,38,26,"<",CARD);
   String name=currentVideo.substring(currentVideo.lastIndexOf('/')+1);if(isVideo(name))name.remove(name.length()-6);
-  center(shortName(name,32),160,17,WHITE);
+  center(shortName(name,23),160,17,WHITE);button(257,4,59,26,videoModeLabel(),CARD);
   drawPlayerTimeline();ui.fillRect(0,206,320,34,BG);
   ui.fillRoundRect(80,207,42,30,7,CARD);ui.fillTriangle(111,214,111,230,96,222,WHITE);ui.fillRect(91,214,3,16,WHITE);
   ui.fillRoundRect(140,207,40,30,7,ACCENT);
   if(playback==Playback::Playing){ui.fillRect(153,214,4,16,BG);ui.fillRect(163,214,4,16,BG);}
   else ui.fillTriangle(155,213,155,231,169,222,BG);
   ui.fillRoundRect(198,207,42,30,7,CARD);ui.fillTriangle(209,214,209,230,224,222,WHITE);ui.fillRect(226,214,3,16,WHITE);
+  button(5,207,62,30,videoSpeedLabel(),CARD);drawPlayerFps();
 }
 static void hidePlayerOverlay(){playerControls=false;setVideoOverlay(false);}
 static bool indexingProgress(uint32_t at,uint32_t bytes){
@@ -200,11 +207,13 @@ static void onTap(int x,int y) {
     lastControlAction=millis();
     if(!playerControls){drawPlayerOverlay();return;}
     if(y<34&&x<50){closeVideo();screen=playerReturn;playerControls=scrubbing=false;drawBrowser();return;}
+    if(y<34&&x>=253&&playback!=Playback::Error){cycleVideoMode();drawPlayerOverlay();return;}
     if(y>=170&&y<193&&x>=8&&x<=312&&canSeekVideo()&&playback!=Playback::Error){
       scrubbing=true;resumeAfterScrub=playback==Playback::Playing;setPaused(true);scrubFrame=uint64_t(constrain(x,16,304)-16)*totalFrames/288;drawPlayerOverlay();return;
     }
     if(y>=204){
-      if(x>=70&&x<=130)stepVideo(-1);
+      if(x<70&&playback!=Playback::Error){cycleVideoSpeed();drawPlayerOverlay();}
+      else if(x>=70&&x<=130)stepVideo(-1);
       else if(x>=131&&x<=189){
         if(playback==Playback::Playing)setPaused(true);
         else if(playback==Playback::Paused)setPaused(false);
@@ -241,7 +250,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);changeScreen(Screen::Home);
 }
 void setup() {
-  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.7 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
+  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.8 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
   tft.initSharedTouch();
@@ -264,5 +273,5 @@ void loop() {
     if(playerControls&&!scrubbing && playback==Playback::Playing){if(millis()-lastControlAction>=4500)hidePlayerOverlay();else if(millis()-lastTimelineDraw>=300)drawPlayerTimeline();}
   }
   if((screen==Screen::Clock||screen==Screen::Home)&&millis()-lastClock>1000){lastClock=millis();static int lastMinute=-1;int m=timeMinutes();if(m!=lastMinute){lastMinute=m;if(screen==Screen::Clock)drawClock();else drawHome();}}
-  delay(3);
+  delay(screen==Screen::Player&&playback==Playback::Playing?1:3);
 }

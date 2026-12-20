@@ -17,6 +17,50 @@ static uint32_t droppedFrames=0, renderedFrames=0, lastTimingLog=0;
 static uint32_t indexCacheStart=0, indexCacheCount=0;
 static uint8_t indexCache[512];
 static bool overlay = false;
+// Keep the known-good boot clock. Faster SPI settings are session-only.
+static constexpr uint32_t safeClock = CYD_40 ? 20000000 : 40000000;
+static const uint32_t videoClocks[] = {20000000, 26000000, 40000000};
+static const char *speedLabels[] = {"20 MHz", "26 MHz", "40 MHz"};
+static const char *modeLabels[] = {"Fit", "Native", "Compact"};
+static uint8_t videoMode=0, videoSpeed=CYD_40?0:2;
+static uint16_t measuredFps=0;
+static uint32_t sampleStart=0, sampleFrames=0;
+struct VideoRect { int x,y,w,h; float scale; };
+static VideoRect videoRect(){
+  if(videoMode==2)return {(tft.width()-240)/2,(tft.height()-180)/2,240,180,0.75f};
+  if(videoMode==1||!CYD_40)return {(tft.width()-320)/2,(tft.height()-240)/2,320,240,1.0f};
+  return {26,0,427,320,4.0f/3.0f};
+}
+static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;if(clear)measuredFps=0;}
+static void sampleFrame(){
+  // Overlay clipping renders fewer pixels; report only unobscured playback.
+  if(overlay)return;
+  ++sampleFrames;
+  uint32_t elapsed=millis()-sampleStart;
+  if(elapsed>=2000){
+    measuredFps=uint16_t(uint64_t(sampleFrames)*10000/elapsed);
+    resetSample(false);
+  }
+}
+const char *videoModeLabel(){return modeLabels[videoMode];}
+const char *videoSpeedLabel(){return speedLabels[videoSpeed];}
+uint16_t videoRenderedFpsTenths(){return measuredFps;}
+static void clearVideoMargins(){
+  VideoRect r=videoRect();tft.clearClipRect();
+  if(r.y>0)tft.fillRect(0,0,tft.width(),r.y,TFT_BLACK);
+  if(r.y+r.h<tft.height())tft.fillRect(0,r.y+r.h,tft.width(),tft.height()-r.y-r.h,TFT_BLACK);
+  if(r.x>0)tft.fillRect(0,r.y,r.x,r.h,TFT_BLACK);
+  if(r.x+r.w<tft.width())tft.fillRect(r.x+r.w,r.y,tft.width()-r.x-r.w,r.h,TFT_BLACK);
+}
+void cycleVideoMode(){
+  videoMode=(videoMode+1)%3;if(!CYD_40&&videoMode==1)videoMode=2;
+  resetSample(true);clearVideoMargins();redrawVideo();
+}
+void cycleVideoSpeed(){
+  videoSpeed=(videoSpeed+1)%3;
+  if(file)tft.setDisplayClock(videoClocks[videoSpeed]);
+  resetSample(true);redrawVideo();
+}
 
 static int getByte() {
   if (pos == used) { int n = file.read(input, sizeof(input)); if (n <= 0) return -1; used = n; pos = 0; }
@@ -56,6 +100,7 @@ void closeVideo() {
   free(frame); frame=nullptr; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
   indexCacheCount=0;droppedFrames=renderedFrames=0;mediaClock.start(0,15,millis(),false);
   playback=Playback::Idle; overlay=false; tft.clearClipRect();
+  tft.setDisplayClock(safeClock);resetSample(true);
 }
 static void fail(const char *message) {
   closeVideo(); playback=Playback::Error; videoError=message;
@@ -122,7 +167,7 @@ bool openVideo(const String &path,IndexProgress progress) {
     if(!jump(0)){fail("Cannot rewind video");return false;}
   }
   Serial.printf("Video: %u frames at %u fps\n",totalFrames,videoFps);
-  tft.fillScreen(TFT_BLACK);mediaClock.start(0,videoFps,millis());lastTimingLog=millis();playback=Playback::Playing;return true;
+  tft.setDisplayClock(videoClocks[videoSpeed]);tft.fillScreen(TFT_BLACK);mediaClock.start(0,videoFps,millis());lastTimingLog=millis();resetSample(true);playback=Playback::Playing;return true;
 }
 bool redrawVideo() {
   if(!frame||!lastLen)return false;
@@ -130,19 +175,18 @@ bool redrawVideo() {
     int top=tft.height()*34/240, bottom=tft.height()*160/240;
     tft.setClipRect(0,top,tft.width(),bottom-top);
   }
-  bool ok=CYD_40
-    ? tft.drawJpg(frame,lastLen,26,0,427,320,0,0,4.0f/3.0f,4.0f/3.0f)
-    : tft.drawJpg(frame,lastLen,0,0,320,240);
+  VideoRect r=videoRect();
+  bool ok=tft.drawJpg(frame,lastLen,r.x,r.y,r.w,r.h,0,0,r.scale,r.scale);
   tft.clearClipRect();return ok;
 }
 void setVideoOverlay(bool visible) {
   if(overlay==visible)return;
   overlay=visible;
-  if(!visible){tft.clearClipRect();tft.fillScreen(TFT_BLACK);redrawVideo();}
+  if(!visible){clearVideoMargins();redrawVideo();resetSample(false);}
 }
 void setPaused(bool paused) {
   if(paused&&playback==Playback::Playing){mediaClock.pause(millis());playback=Playback::Paused;}
-  if(!paused&&playback==Playback::Paused){mediaClock.resume(millis());playback=Playback::Playing;}
+  if(!paused&&playback==Playback::Paused){mediaClock.resume(millis());playback=Playback::Playing;resetSample(false);}
 }
 uint32_t videoPositionFrame(){
   if(playback==Playback::Ended)return totalFrames;
@@ -168,7 +212,7 @@ bool seekVideo(uint32_t target,bool resume) {
   if(len<=0){fail("Seek frame invalid");return false;}
   lastLen=len;frameCount=target+1;
   if(!redrawVideo()){fail("JPEG decode failed");return false;}
-  mediaClock.start(target,videoFps,millis(),resume);playback=resume?Playback::Playing:Playback::Paused;
+  mediaClock.start(target,videoFps,millis(),resume);playback=resume?Playback::Playing:Playback::Paused;resetSample(false);
   return true;
 }
 static void finishVideo(){
@@ -215,9 +259,9 @@ bool tickVideo() {
     if(frameCount>target || reads>=8 || millis()-begin>=24)break;
   }
   if(!redrawVideo()){fail("JPEG decode failed");return true;}
-  ++renderedFrames;
+  ++renderedFrames;sampleFrame();
   if(millis()-lastTimingLog>=5000){
-    lastTimingLog=millis();Serial.printf("Video: clock frame %u, next %u, rendered %u, skipped %u\n",mediaClock.frame(lastTimingLog),frameCount,renderedFrames,droppedFrames);
+    lastTimingLog=millis();Serial.printf("Video: %s / %s, full-frame %u.%u FPS (source %u), clock frame %u, next %u, rendered %u, skipped %u\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,videoFps,mediaClock.frame(lastTimingLog),frameCount,renderedFrames,droppedFrames);
   }
   if(totalFrames&&frameCount>=totalFrames&&mediaClock.frame(millis())>=totalFrames)finishVideo();
   return true;

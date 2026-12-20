@@ -45,6 +45,7 @@ class BoardDisplay : public lgfx::LGFX_Device {
 #endif
   lgfx::Light_PWM light;
 public:
+  void setDisplayClock(uint32_t hz) { bus.setClock(hz); }
   BoardDisplay() {
     auto b = bus.config();
     b.spi_host = SPI2_HOST; b.spi_mode = 0; b.freq_write = CYD_40 ? 20000000 : 40000000;
