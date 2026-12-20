@@ -27,10 +27,11 @@ static bool overlay = false;
 static bool indexedVideo=false;
 // Keep the known-good boot clock. Faster SPI settings are session-only.
 static constexpr uint32_t safeClock = CYD_40 ? 20000000 : 40000000;
-static const uint32_t videoClocks[] = {20000000, 26000000, 40000000};
-static const char *speedLabels[] = {"20 MHz", "26 MHz", "40 MHz"};
+static const uint32_t videoClocks[] = {20000000, 26000000, 40000000, 80000000};
+static const char *speedLabels[] = {"20 MHz", "26 MHz", "40 MHz", "80 MHz"};
 static const char *modeLabels[] = {"Fit", "Native", "Compact", "Half", "Native+", "Parallel"};
-static uint8_t videoMode=0, videoSpeed=2;
+static constexpr uint8_t defaultVideoSpeed=2, experimentalVideoSpeed=3;
+static uint8_t videoMode=0, videoSpeed=defaultVideoSpeed;
 static uint16_t measuredFps=0;
 static uint32_t sampleStart=0, sampleFrames=0;
 struct ReadTiming { uint32_t index=0,seek=0,io=0; };
@@ -81,8 +82,9 @@ void cycleVideoMode(){
 }
 void cycleVideoSpeed(){
   drainPrefetch();estimatedDrawUs=50000;
-  videoSpeed=(videoSpeed+1)%3;
-  if(file)tft.setDisplayClock(videoClocks[videoSpeed]);
+  videoSpeed=(videoSpeed+1)%(sizeof(videoClocks)/sizeof(videoClocks[0]));
+  if(file){tft.waitDMA();tft.setDisplayClock(videoClocks[videoSpeed]);}
+  Serial.printf("Video: LCD clock requested %s%s\n",videoSpeedLabel(),videoSpeed==experimentalVideoSpeed?" (experimental; BOOT/RESET to recover)":"");
   resetSample(true);redrawVideo();
 }
 
@@ -207,6 +209,8 @@ void closeVideo() {
   free(frame); frame=nullptr; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
   indexCacheCount=0;droppedFrames=renderedFrames=0;mediaClock.start(0,15,millis(),false);
   playback=Playback::Idle; overlay=false; tft.clearClipRect();
+  // Do not carry the out-of-spec experimental clock into a new video.
+  if(videoSpeed==experimentalVideoSpeed)videoSpeed=defaultVideoSpeed;
   tft.setDisplayClock(safeClock);resetSample(true);
 }
 static void fail(const char *message) {
