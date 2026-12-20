@@ -3,7 +3,8 @@
 BoardDisplay tft;
 Preferences prefs;
 bool sdReady = false;
-bool sdFastMode = false;
+bool sdFastMode = true;
+bool videoPortrait = false;
 uint32_t sdClockHz = 0;
 uint8_t brightness = 180;
 TouchMap touchMap{250, 3800, 3800, 250, false};
@@ -37,10 +38,32 @@ bool readRawTouch(RawTouch &p) {
   p = {(a+a2)/2, (b+b2)/2}; return true;
 #endif
 }
+void setVideoPortrait(bool portrait) {
+  if(videoPortrait==portrait)return;
+  tft.waitDMA();videoPortrait=portrait;
+  tft.setRotation(portrait?0:1);tft.clearClipRect();
+}
+int uiPhysicalY(int y) {
+  if(!videoPortrait)return y*tft.height()/240;
+  if(y<=34)return y;
+  if(y>=160)return tft.height()-240+y;
+  return 34+(y-34)*(tft.height()-114)/126;
+}
+int uiLogicalY(int y) {
+  if(!videoPortrait)return y*240/tft.height();
+  if(y<=34)return y;
+  if(y>=tft.height()-80)return 240-tft.height()+y;
+  return 34+(y-34)*126/(tft.height()-114);
+}
 void mapTouch(const RawTouch &p, int &x, int &y) {
   const int a = touchMap.swap ? p.b : p.a, b = touchMap.swap ? p.a : p.b;
   x = constrain(map(a, touchMap.x0, touchMap.x1, 0, 319), 0, 319);
   y = constrain(map(b, touchMap.y0, touchMap.y1, 0, 239), 0, 239);
+  if(videoPortrait){
+    int oldX=x;
+    x=map(y,0,239,319,0);
+    y=uiLogicalY(map(oldX,0,319,0,tft.height()-1));
+  }
 }
 void saveTouchMap(const TouchMap &m) {
   touchMap = m; prefs.putBytes("touch", &touchMap, sizeof(touchMap));

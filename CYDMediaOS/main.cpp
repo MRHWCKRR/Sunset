@@ -271,7 +271,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);changeScreen(Screen::Home);
 }
 void setup() {
-  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.15 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
+  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.16 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
   tft.initSharedTouch();

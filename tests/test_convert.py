@@ -86,6 +86,28 @@ class ConverterTests(unittest.TestCase):
                 end = offsets[i+1] if i+1 < len(offsets) else len(raw)
                 self.assertEqual(load_converter().validate_mjpeg(io.BytesIO(raw[start:end])), 1)
 
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg is not installed')
+    def test_aspect_preserving_sizes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for w,h,large,small in [(640,360,(480,270),(320,180)),
+                                     (360,640,(270,480),(180,320)),
+                                     (400,400,(320,320),(240,240)),
+                                     (800,300,(480,180),(320,120)),
+                                     (400,300,(426,320),(320,240))]:
+                source = root / f'{w}x{h}.mp4'
+                subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i',
+                                f'color=red:s={w}x{h}:r=15:d=0.2','-c:v','mpeg4',str(source)],check=True)
+                for mode,expected in [('screen',large),('smooth',small)]:
+                    target=root / f'{w}x{h}-{mode}.mjpeg'
+                    result=self.run_tool(source,target,'--size',mode)
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    raw=target.read_bytes()
+                    pos=raw.index(b'\xff\xc0')
+                    height,width=struct.unpack_from('>HH',raw,pos+5)
+                    self.assertEqual((width,height),expected)
+                    self.assertEqual(load_converter().validate_mjpeg(io.BytesIO(raw)),3)
+
     def test_index_preserves_exact_offsets_for_variable_size_frames(self):
         module = load_converter()
         frame = b'\xff\xd8\xff\xda\x00\x02\x01\xff\xd9'

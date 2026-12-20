@@ -4,8 +4,8 @@
 // Existing app layouts use logical 320x240 coordinates. Scale drawing directly
 // to the physical panel, with no full-screen framebuffer allocation.
 class UiCanvas {
-  static int sx(int x) { return x * (CYD_40 ? 480 : 320) / 320; }
-  static int sy(int y) { return y * (CYD_40 ? 320 : 240) / 240; }
+  static int sx(int x) { return x * tft.width() / 320; }
+  static int sy(int y) { return uiPhysicalY(y); }
 public:
   void setClipRect(int x,int y,int w,int h) { tft.setClipRect(sx(x),sy(y),sx(x+w)-sx(x),sy(y+h)-sy(y)); }
   void clearClipRect() { tft.clearClipRect(); }
@@ -20,6 +20,6 @@ public:
   void setTextDatum(lgfx::textdatum_t datum) { tft.setTextDatum(datum); }
   void setTextColor(uint16_t c) { tft.setTextColor(c); }
   void setTextColor(uint16_t c,uint16_t bg) { tft.setTextColor(c,bg); }
-  void setTextSize(float s) { tft.setTextSize(s*(CYD_40?1.5f:1.0f),s*(CYD_40?1.333333f:1.0f)); }
+  void setTextSize(float s) { tft.setTextSize(s*tft.width()/320.0f,videoPortrait?s*tft.width()/320.0f:s*tft.height()/240.0f); }
   void drawString(const char* s,int x,int y) { tft.drawString(s,sx(x),sy(y)); }
 };

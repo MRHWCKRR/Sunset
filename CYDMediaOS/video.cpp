@@ -25,13 +25,14 @@ static uint32_t indexCacheStart=0, indexCacheCount=0;
 static uint8_t indexCache[512];
 static bool overlay = false;
 static bool indexedVideo=false;
+static int sourceWidth=320,sourceHeight=240;
 // Keep the known-good boot clock. Faster SPI settings are session-only.
 static constexpr uint32_t safeClock = CYD_40 ? 20000000 : 40000000;
 static const uint32_t videoClocks[] = {20000000, 26000000, 40000000, 80000000};
 static const char *speedLabels[] = {"20 MHz", "26 MHz", "40 MHz", "80 MHz"};
 static const char *modeLabels[] = {"Fit", "Native", "Compact", "Half", "Native+", "Parallel", "Turbo", "Turbo+"};
 static constexpr uint8_t defaultVideoSpeed=2, experimentalVideoSpeed=3;
-static uint8_t videoMode=0, videoSpeed=defaultVideoSpeed;
+static uint8_t videoMode=CYD_JPEGDEC?7:5, videoSpeed=defaultVideoSpeed;
 static uint16_t measuredFps=0;
 static uint32_t sampleStart=0, sampleFrames=0;
 struct ReadTiming { uint32_t index=0,seek=0,io=0; };
@@ -51,10 +52,11 @@ static void drainPrefetch();
 static bool parallelMode(){return videoMode==5||videoMode==7;}
 struct VideoRect { int x,y,w,h; float scale; };
 static VideoRect videoRect(){
-  if(videoMode==3)return {(tft.width()-160)/2,(tft.height()-120)/2,160,120,0.5f};
-  if(videoMode==2)return {(tft.width()-240)/2,(tft.height()-180)/2,240,180,0.75f};
-  if(videoMode==1||videoMode>=4||!CYD_40)return {(tft.width()-320)/2,(tft.height()-240)/2,320,240,1.0f};
-  return {26,0,427,320,4.0f/3.0f};
+  float fit=min(float(tft.width())/sourceWidth,float(tft.height())/sourceHeight);
+  float scale=videoMode==0?fit:min(fit,videoMode==3?0.5f:videoMode==2?0.75f:1.0f);
+  int w=min(int(tft.width()),max(1,int(sourceWidth*scale+0.5f)));
+  int h=min(int(tft.height()),max(1,int(sourceHeight*scale+0.5f)));
+  return {(tft.width()-w)/2,(tft.height()-h)/2,w,h,scale};
 }
 static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=waitUs=drawUs=jpegBytes=indexUs=seekUs=ioUs=stripWaitUs=stripSubmitUs=stripCpuUs=0;prefetchedSamples=stripSamples=fastSamples=0;if(clear)measuredFps=0;}
 static void sampleFrame(uint32_t readTime,uint32_t waitTime,uint32_t drawTime,bool prefetched,const ReadTiming &timing){
@@ -228,7 +230,7 @@ void closeVideo() {
   playback=Playback::Idle; overlay=false; tft.clearClipRect();
   // Do not carry the out-of-spec experimental clock into a new video.
   if(videoSpeed==experimentalVideoSpeed)videoSpeed=defaultVideoSpeed;
-  tft.setDisplayClock(safeClock);resetSample(true);
+  tft.setDisplayClock(safeClock);setVideoPortrait(false);sourceWidth=320;sourceHeight=240;resetSample(true);
 }
 static void fail(const char *message) {
   closeVideo(); playback=Playback::Error; videoError=message;
@@ -280,6 +282,28 @@ static bool buildLegacy(IndexProgress progress) {
   }
   totalFrames=count;return count!=0;
 }
+// Dimensions from the first baseline JPEG. The converter keeps them constant.
+static bool jpegDimensions(const uint8_t *data,size_t len,int &w,int &h){
+  if(len<4||data[0]!=0xff||data[1]!=0xd8)return false;
+  size_t p=2;
+  while(p<len){
+    if(data[p++]!=0xff)return false;
+    while(p<len&&data[p]==0xff)++p;
+    if(p>=len)return false;
+    uint8_t marker=data[p++];
+    if(marker==0xda||marker==0xd9||p+2>len)return false;
+    size_t n=(size_t(data[p])<<8)|data[p+1];
+    if(n<2||n>len-p)return false;
+    if(marker==0xc0||marker==0xc1||marker==0xc2){
+      if(n<8)return false;
+      h=(int(data[p+3])<<8)|data[p+4];
+      w=(int(data[p+5])<<8)|data[p+6];
+      return w>0&&h>0&&w<=480&&h<=480;
+    }
+    p+=n;
+  }
+  return false;
+}
 bool openVideo(const String &path,IndexProgress progress) {
   closeVideo();videoError="";
   if(!sdReady){fail("SD card unavailable");return false;}
@@ -297,25 +321,32 @@ bool openVideo(const String &path,IndexProgress progress) {
     if(!buildLegacy(progress))Serial.println("Video: legacy seeking unavailable");
     if(!jump(0)){fail("Cannot rewind video");return false;}
   }
-  Serial.printf("Video: %u frames at %u fps\n",totalFrames,videoFps);
+  ReadTiming firstTiming;
+  int firstLen=indexedVideo?readIndexedFrame(0,frame,firstTiming):readFrame();
+  if(firstLen<=0||!jpegDimensions(frame,firstLen,sourceWidth,sourceHeight)){
+    fail("Invalid video dimensions");return false;
+  }
+  if(!indexedVideo&&!jump(0)){fail("Cannot rewind video");return false;}
+  setVideoPortrait(sourceHeight>sourceWidth);
+  Serial.printf("Video: %u frames at %u fps, %dx%d (%s)\n",totalFrames,videoFps,sourceWidth,sourceHeight,videoPortrait?"portrait":"landscape");
   tft.setDisplayClock(videoClocks[videoSpeed]);tft.fillScreen(TFT_BLACK);mediaClock.start(0,videoFps,millis());lastTimingLog=millis();resetSample(true);playback=Playback::Playing;return true;
 }
 bool redrawVideo() {
   latestStripTiming=StripTiming{};
   if(!frame||!lastLen)return false;
   if(overlay) {
-    int top=tft.height()*34/240, bottom=tft.height()*160/240;
+    int top=uiPhysicalY(34), bottom=uiPhysicalY(160);
     tft.setClipRect(0,top,tft.width(),bottom-top);
   }
   VideoRect r=videoRect();
   // Only full, unclipped Native+ frames use strip DMA; normal Native and
   // the overlay use the tested original renderer for comparison and safety.
-  if(videoMode>=4&&!overlay&&!stripFailed){
+  if(videoMode>=4&&r.scale==1.0f&&!overlay&&!stripFailed){
     if(videoMode>=6&&!turboFailed){
-      if(drawTurboStrips(frame,lastLen,r.x,r.y,latestStripTiming))return true;
+      if(drawTurboStrips(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,latestStripTiming))return true;
       turboFailed=true;releaseVideoStrips();Serial.println("Video: JPEGDEC unavailable; using original strip decoder");
     }
-    if(drawNativeStrips(frame,lastLen,r.x,r.y,latestStripTiming))return true;
+    if(drawNativeStrips(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,latestStripTiming))return true;
     stripFailed=true;releaseVideoStrips();Serial.println("Video: Native+ unavailable; using original JPEG renderer");
   }
   bool ok=tft.drawJpg(frame,lastLen,r.x,r.y,r.w,r.h,0,0,r.scale,r.scale);

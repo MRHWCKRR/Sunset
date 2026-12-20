@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare silent, fixed-size video for CYD Media OS."""
+"""Prepare silent, aspect-preserving video for CYD Media OS."""
 import argparse
 import pathlib
 import shutil
@@ -70,11 +70,20 @@ def write_index(video, output, fps):
         return frames
 
 
+def video_filter(fps, size):
+    long, short = (480, 320) if size == 'screen' else (320, 240)
+    w = f'if(gte(dar,1),{long},{short})'
+    h = f'if(gte(dar,1),{short},{long})'
+    return (f"fps={fps},scale=w='max(2,trunc(min({w},{h}*dar)/2+0.000001)*2)'"
+            f":h='max(2,trunc(min({h},{w}/dar)/2+0.000001)*2)',setsar=1")
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Convert video to 320x240 MJPEG for CYD Media OS.')
+    parser = argparse.ArgumentParser(description='Convert video to aspect-preserving MJPEG (480x320 screen or 320x240 smooth) for CYD Media OS.')
     parser.add_argument('source', type=pathlib.Path)
     parser.add_argument('output', type=pathlib.Path, help='Destination .mjpeg file')
     parser.add_argument('--fps', type=int, choices=(15, 24), default=15, help='Frames per second (default: 15)')
+    parser.add_argument('--size', choices=('screen', 'smooth'), default='screen', help='Maximum screen coverage or smaller 320x240 performance profile')
     parser.add_argument('--quality', type=int, choices=range(5, 16), default=9)
     parser.add_argument('--ffmpeg', default='ffmpeg', help='Path to FFmpeg executable')
     args = parser.parse_args()
@@ -92,7 +101,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         staged = pathlib.Path(tmp) / 'video.mjpeg'
         command = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-i', str(args.source), '-an',
-                   '-vf', f'fps={args.fps},scale=320:240:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=320:240:(ow-iw)/2:(oh-ih)/2:black',
+                   '-vf', video_filter(args.fps, args.size),
                    '-c:v', 'mjpeg', '-threads', '1', '-pix_fmt', 'yuvj420p', '-q:v', str(args.quality), '-f', 'mjpeg', str(staged)]
         try:
             subprocess.run(command, check=True)

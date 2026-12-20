@@ -113,3 +113,8 @@ bool readRawTouch(RawTouch &p);
 void mapTouch(const RawTouch &p, int &x, int &y);
 void setBrightness(uint8_t value);
 void saveTouchMap(const TouchMap &m);
+
+extern bool videoPortrait;
+void setVideoPortrait(bool portrait);
+int uiPhysicalY(int y);
+int uiLogicalY(int y);
