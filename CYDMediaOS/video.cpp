@@ -1,6 +1,9 @@
 #include "video.hpp"
 #include "playback_clock.hpp"
 #include "video_strips.hpp"
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 Playback playback = Playback::Idle;
 const char *videoError = "";
@@ -18,6 +21,7 @@ static uint32_t droppedFrames=0, renderedFrames=0, lastTimingLog=0;
 static uint32_t indexCacheStart=0, indexCacheCount=0;
 static uint8_t indexCache[512];
 static bool overlay = false;
+static bool indexedVideo=false;
 // Keep the known-good boot clock. Faster SPI settings are session-only.
 static constexpr uint32_t safeClock = CYD_40 ? 20000000 : 40000000;
 static const uint32_t videoClocks[] = {20000000, 26000000, 40000000};
@@ -26,8 +30,15 @@ static const char *modeLabels[] = {"Fit", "Native", "Compact", "Half", "Native+"
 static uint8_t videoMode=0, videoSpeed=2;
 static uint16_t measuredFps=0;
 static uint32_t sampleStart=0, sampleFrames=0;
-static uint64_t readUs=0, drawUs=0, jpegBytes=0;
+static uint64_t readUs=0, waitUs=0, drawUs=0, jpegBytes=0;
+static uint32_t prefetchedSamples=0, estimatedDrawUs=50000;
 static bool stripFailed=false;
+static uint8_t *prefetchBuffer=nullptr;
+static SemaphoreHandle_t readRequest=nullptr, readReady=nullptr;
+static bool readPending=false, prefetchDisabled=false;
+static uint32_t prefetchTarget=0, prefetchReadUs=0;
+static int prefetchResult=0;
+static void drainPrefetch();
 struct VideoRect { int x,y,w,h; float scale; };
 static VideoRect videoRect(){
   if(videoMode==3)return {(tft.width()-160)/2,(tft.height()-120)/2,160,120,0.5f};
@@ -35,15 +46,15 @@ static VideoRect videoRect(){
   if(videoMode==1||videoMode==4||!CYD_40)return {(tft.width()-320)/2,(tft.height()-240)/2,320,240,1.0f};
   return {26,0,427,320,4.0f/3.0f};
 }
-static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=drawUs=jpegBytes=0;if(clear)measuredFps=0;}
-static void sampleFrame(uint32_t readTime,uint32_t drawTime){
+static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=waitUs=drawUs=jpegBytes=0;prefetchedSamples=0;if(clear)measuredFps=0;}
+static void sampleFrame(uint32_t readTime,uint32_t waitTime,uint32_t drawTime,bool prefetched){
   // Overlay clipping renders fewer pixels; report only unobscured playback.
   if(overlay)return;
-  ++sampleFrames;readUs+=readTime;drawUs+=drawTime;jpegBytes+=lastLen;
+  ++sampleFrames;readUs+=readTime;waitUs+=waitTime;drawUs+=drawTime;jpegBytes+=lastLen;if(prefetched)++prefetchedSamples;
   uint32_t elapsed=millis()-sampleStart;
   if(elapsed>=2000){
     measuredFps=uint16_t(uint64_t(sampleFrames)*10000/elapsed);
-    Serial.printf("PERF: %s %s %u.%u FPS | read %u us | decode+LCD %u us | JPEG %u bytes | %s\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,(unsigned)(readUs/sampleFrames),(unsigned)(drawUs/sampleFrames),(unsigned)(jpegBytes/sampleFrames),seekIndex?"indexed":"legacy");
+    Serial.printf("PERF: %s %s %u.%u FPS | read %u us | read wait %u us | decode+LCD %u us | JPEG %u bytes | prefetch %u/%u | %s\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,(unsigned)(readUs/sampleFrames),(unsigned)(waitUs/sampleFrames),(unsigned)(drawUs/sampleFrames),(unsigned)(jpegBytes/sampleFrames),(unsigned)prefetchedSamples,(unsigned)sampleFrames,indexedVideo?"indexed":"legacy");
     resetSample(false);
   }
 }
@@ -58,10 +69,12 @@ static void clearVideoMargins(){
   if(r.x+r.w<tft.width())tft.fillRect(r.x+r.w,r.y,tft.width()-r.x-r.w,r.h,TFT_BLACK);
 }
 void cycleVideoMode(){
+  drainPrefetch();
   videoMode=(videoMode+1)%5;if(!CYD_40&&videoMode==1)videoMode=2;
   resetSample(true);clearVideoMargins();redrawVideo();
 }
 void cycleVideoSpeed(){
+  drainPrefetch();estimatedDrawUs=50000;
   videoSpeed=(videoSpeed+1)%3;
   if(file)tft.setDisplayClock(videoClocks[videoSpeed]);
   resetSample(true);redrawVideo();
@@ -103,7 +116,7 @@ static bool openIndex(const String &path) {
 // The converter already validates JPEG boundaries when creating CYI1.
 // For indexed videos, read the exact frame in one bulk operation instead
 // of reparsing every byte; reject corrupt offsets and missing SOI/EOI.
-static int readIndexedFrame(uint32_t target){
+static int readIndexedFrame(uint32_t target,uint8_t *dest){
   if(target>=totalFrames)return 0;
   uint32_t begin=0,end=uint32_t(file.size());
   if(!indexOffset(target,begin)||(target+1<totalFrames&&!indexOffset(target+1,end)))return -1;
@@ -111,10 +124,50 @@ static int readIndexedFrame(uint32_t target){
   if(offset()!=begin&&!jump(begin))return -1;
   pos=used=0;
   size_t len=end-begin;
-  if(file.read(frame,len)!=len||frame[0]!=0xff||frame[1]!=0xd8||frame[len-2]!=0xff||frame[len-1]!=0xd9)return -1;
+  if(file.read(dest,len)!=len||dest[0]!=0xff||dest[1]!=0xd8||dest[len-2]!=0xff||dest[len-1]!=0xd9)return -1;
   return int(len);
 }
+// The worker exclusively owns the SD file and index during a request. The
+// player can read or close them only after taking the completion semaphore.
+// LCD operations never run on the worker. The two buffers exchange roles
+// only after completion, preventing the decoder from seeing partially read data.
+static void prefetchTask(void *){
+  for(;;){
+    xSemaphoreTake(readRequest,portMAX_DELAY);
+    uint32_t begin=micros();
+    prefetchResult=readIndexedFrame(prefetchTarget,prefetchBuffer);
+    prefetchReadUs=micros()-begin;
+    xSemaphoreGive(readReady);
+  }
+}
+static void drainPrefetch(){
+  if(readPending){xSemaphoreTake(readReady,portMAX_DELAY);readPending=false;}
+}
+static bool preparePrefetch(){
+#if !CYD_VIDEO_PREFETCH || defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
+  return false;
+#else
+  if(prefetchDisabled||!indexedVideo||videoMode!=4||overlay)return false;
+  if(!prefetchBuffer)prefetchBuffer=static_cast<uint8_t*>(malloc(FRAME_MAX));
+  if(!prefetchBuffer){prefetchDisabled=true;Serial.println("Video: prefetch unavailable (memory)");return false;}
+  if(!readRequest){
+    readRequest=xSemaphoreCreateBinary();readReady=xSemaphoreCreateBinary();
+    if(!readRequest||!readReady||xTaskCreatePinnedToCore(prefetchTask,"VideoSD",4096,nullptr,1,nullptr,xPortGetCoreID()==0?1:0)!=pdPASS){
+      if(readRequest)vSemaphoreDelete(readRequest);
+      if(readReady)vSemaphoreDelete(readReady);
+      readRequest=readReady=nullptr;free(prefetchBuffer);prefetchBuffer=nullptr;
+      prefetchDisabled=true;Serial.println("Video: prefetch unavailable (worker)");return false;
+    }
+  }
+  return true;
+#endif
+}
+static void startPrefetch(uint32_t target){
+  if(readPending||target>=totalFrames||!preparePrefetch())return;
+  prefetchTarget=target;readPending=true;xSemaphoreGive(readRequest);
+}
 void closeVideo() {
+  drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;prefetchDisabled=false;indexedVideo=false;estimatedDrawUs=50000;
   releaseVideoStrips();stripFailed=false;
   if(file)file.close(); if(seekIndex)seekIndex.close();
   free(frame); frame=nullptr; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
@@ -181,7 +234,8 @@ bool openVideo(const String &path,IndexProgress progress) {
   file=SD.open(path);
   if(!file||file.isDirectory()||!file.size()||file.size()>UINT32_MAX){fail("Cannot open video");return false;}
   frame=static_cast<uint8_t*>(malloc(FRAME_MAX));if(!frame){fail("Not enough memory");return false;}
-  if(!openIndex(stem+".idx")){
+  indexedVideo=openIndex(stem+".idx");
+  if(!indexedVideo){
     Serial.println("Video: building legacy seek index");
     if(!buildLegacy(progress))Serial.println("Video: legacy seeking unavailable");
     if(!jump(0)){fail("Cannot rewind video");return false;}
@@ -207,11 +261,12 @@ bool redrawVideo() {
 }
 void setVideoOverlay(bool visible) {
   if(overlay==visible)return;
+  drainPrefetch();
   overlay=visible;
   if(!visible){clearVideoMargins();redrawVideo();resetSample(false);}
 }
 void setPaused(bool paused) {
-  if(paused&&playback==Playback::Playing){mediaClock.pause(millis());playback=Playback::Paused;}
+  if(paused&&playback==Playback::Playing){mediaClock.pause(millis());drainPrefetch();playback=Playback::Paused;}
   if(!paused&&playback==Playback::Paused){mediaClock.resume(millis());playback=Playback::Playing;resetSample(false);}
 }
 uint32_t videoPositionFrame(){
@@ -219,14 +274,14 @@ uint32_t videoPositionFrame(){
   if(playback==Playback::Idle||playback==Playback::Error)return 0;
   uint32_t at=mediaClock.frame(millis());return totalFrames?min(at,totalFrames):at;
 }
-bool canSeekVideo(){return totalFrames && (seekIndex || legacyCount);}
+bool canSeekVideo(){return totalFrames && (indexedVideo || legacyCount);}
 bool seekVideo(uint32_t target,bool resume) {
-  if(!file||!frame||!canSeekVideo())return false;
+  drainPrefetch();if(!file||!frame||!canSeekVideo())return false;
   target=min(target,totalFrames-1);
   uint32_t at=0,start=target;
   int len=0;
-  if(seekIndex) {
-    len=readIndexedFrame(target);
+  if(indexedVideo) {
+    len=readIndexedFrame(target,frame);
   } else {
     if(!legacyCount)return false;
     uint32_t slot=target/legacyStride;if(slot>=legacyCount)return false;
@@ -242,6 +297,7 @@ bool seekVideo(uint32_t target,bool resume) {
   return true;
 }
 static void finishVideo(){
+  drainPrefetch();
   if(!totalFrames)totalFrames=frameCount;
   mediaClock.pause(millis());playback=Playback::Ended;videoError="End of video";
   Serial.printf("Video: playback ended; rendered %u, skipped %u frames\n",renderedFrames,droppedFrames);
@@ -252,12 +308,27 @@ bool tickVideo() {
   if(totalFrames&&frameCount>=totalFrames){if(due>=totalFrames){finishVideo();return true;}return false;}
   uint32_t target=totalFrames?min(due,totalFrames-1):due;
   if(target<frameCount)return false;
-  uint32_t readStart=micros();
+  // A predicted frame may be slightly ahead of the clock; don't show it
+  // early. Keep it ready until due instead of skipping the clock forward.
+  if(readPending&&prefetchTarget>target)return false;
+  uint32_t readStart=micros(), actualReadUs=0;
+  bool prefetched=false;
 
   // MJPEG frames are independent. Jump straight to the frame now due, never
   // slow the media clock to compensate for display/SD decoding time.
-  if(seekIndex){
-    int len=readIndexedFrame(target);
+  if(indexedVideo){
+    int len=0;
+    if(readPending){
+      drainPrefetch();
+      // Allow at most one source frame of lateness to avoid discarding usable
+      // data when a JPEG or SD access takes slightly longer than predicted.
+      if(prefetchResult<=0){prefetchDisabled=true;Serial.println("Video: prefetch failed; retrying synchronously");}
+      if(prefetchResult>0&&prefetchTarget>=frameCount&&target-prefetchTarget<=1){
+        target=prefetchTarget;len=prefetchResult;actualReadUs=prefetchReadUs;prefetched=true;
+        auto *previous=frame;frame=prefetchBuffer;prefetchBuffer=previous;
+      }
+    }
+    if(!prefetched){uint32_t begin=micros();len=readIndexedFrame(target,frame);actualReadUs=micros()-begin;}
     if(len<=0){fail("Invalid indexed JPEG frame");return true;}
     droppedFrames+=target-frameCount;frameCount=target+1;lastLen=len;
   }else{
@@ -287,9 +358,20 @@ bool tickVideo() {
     if(frameCount>target || reads>=8 || millis()-begin>=24)break;
   }
   }
+  uint32_t waitTime=micros()-readStart;
+  if(!indexedVideo)actualReadUs=waitTime;
+  // Estimate when the current draw will finish. Read that frame in parallel
+  // on the other core; bias slightly early to avoid waiting for a future frame.
+  if(indexedVideo&&frameCount<totalFrames&&videoMode==4&&!overlay){
+    uint32_t leadMs=estimatedDrawUs/1000;
+    uint32_t next=max(frameCount,mediaClock.frame(millis()+(leadMs>4?leadMs-4:0)));
+    startPrefetch(min(next,totalFrames-1));
+  }
   uint32_t drawStart=micros();
   if(!redrawVideo()){fail("JPEG decode failed");return true;}
-  ++renderedFrames;sampleFrame(drawStart-readStart,micros()-drawStart);
+  uint32_t drawTime=micros()-drawStart;
+  if(videoMode==4&&!overlay)estimatedDrawUs=(estimatedDrawUs*3+min(drawTime,uint32_t(200000)))/4;
+  ++renderedFrames;sampleFrame(actualReadUs,waitTime,drawTime,prefetched);
   if(millis()-lastTimingLog>=5000){
     lastTimingLog=millis();Serial.printf("Video: %s / %s, full-frame %u.%u FPS (source %u), clock frame %u, next %u, rendered %u, skipped %u\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,videoFps,mediaClock.frame(lastTimingLog),frameCount,renderedFrames,droppedFrames);
   }

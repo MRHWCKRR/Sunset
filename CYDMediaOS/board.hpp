@@ -23,6 +23,9 @@
 #ifndef CYD_LCD_DMA
 #define CYD_LCD_DMA 1
 #endif
+#ifndef CYD_VIDEO_PREFETCH
+#define CYD_VIDEO_PREFETCH 1
+#endif
 
 #if CYD_40
 // The LCD already owns SPI2 and configured all three bus pins. The stock
