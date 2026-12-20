@@ -21,24 +21,27 @@ static bool overlay = false;
 static constexpr uint32_t safeClock = CYD_40 ? 20000000 : 40000000;
 static const uint32_t videoClocks[] = {20000000, 26000000, 40000000};
 static const char *speedLabels[] = {"20 MHz", "26 MHz", "40 MHz"};
-static const char *modeLabels[] = {"Fit", "Native", "Compact"};
-static uint8_t videoMode=0, videoSpeed=CYD_40?0:2;
+static const char *modeLabels[] = {"Fit", "Native", "Compact", "Half"};
+static uint8_t videoMode=0, videoSpeed=2;
 static uint16_t measuredFps=0;
 static uint32_t sampleStart=0, sampleFrames=0;
+static uint64_t readUs=0, drawUs=0, jpegBytes=0;
 struct VideoRect { int x,y,w,h; float scale; };
 static VideoRect videoRect(){
+  if(videoMode==3)return {(tft.width()-160)/2,(tft.height()-120)/2,160,120,0.5f};
   if(videoMode==2)return {(tft.width()-240)/2,(tft.height()-180)/2,240,180,0.75f};
   if(videoMode==1||!CYD_40)return {(tft.width()-320)/2,(tft.height()-240)/2,320,240,1.0f};
   return {26,0,427,320,4.0f/3.0f};
 }
-static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;if(clear)measuredFps=0;}
-static void sampleFrame(){
+static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=drawUs=jpegBytes=0;if(clear)measuredFps=0;}
+static void sampleFrame(uint32_t readTime,uint32_t drawTime){
   // Overlay clipping renders fewer pixels; report only unobscured playback.
   if(overlay)return;
-  ++sampleFrames;
+  ++sampleFrames;readUs+=readTime;drawUs+=drawTime;jpegBytes+=lastLen;
   uint32_t elapsed=millis()-sampleStart;
   if(elapsed>=2000){
     measuredFps=uint16_t(uint64_t(sampleFrames)*10000/elapsed);
+    Serial.printf("PERF: %s %s %u.%u FPS | read %u us | decode+LCD %u us | JPEG %u bytes | %s\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,(unsigned)(readUs/sampleFrames),(unsigned)(drawUs/sampleFrames),(unsigned)(jpegBytes/sampleFrames),seekIndex?"indexed":"legacy");
     resetSample(false);
   }
 }
@@ -53,7 +56,7 @@ static void clearVideoMargins(){
   if(r.x+r.w<tft.width())tft.fillRect(r.x+r.w,r.y,tft.width()-r.x-r.w,r.h,TFT_BLACK);
 }
 void cycleVideoMode(){
-  videoMode=(videoMode+1)%3;if(!CYD_40&&videoMode==1)videoMode=2;
+  videoMode=(videoMode+1)%4;if(!CYD_40&&videoMode==1)videoMode=2;
   resetSample(true);clearVideoMargins();redrawVideo();
 }
 void cycleVideoSpeed(){
@@ -94,6 +97,20 @@ static bool openIndex(const String &path) {
     seekIndex.close(); return false;
   }
   totalFrames=count; return true;
+}
+// The converter already validates JPEG boundaries when creating CYI1.
+// For indexed videos, read the exact frame in one bulk operation instead
+// of reparsing every byte; reject corrupt offsets and missing SOI/EOI.
+static int readIndexedFrame(uint32_t target){
+  if(target>=totalFrames)return 0;
+  uint32_t begin=0,end=uint32_t(file.size());
+  if(!indexOffset(target,begin)||(target+1<totalFrames&&!indexOffset(target+1,end)))return -1;
+  if(end<=begin||end-begin<4||end-begin>FRAME_MAX)return -1;
+  if(offset()!=begin&&!jump(begin))return -1;
+  pos=used=0;
+  size_t len=end-begin;
+  if(file.read(frame,len)!=len||frame[0]!=0xff||frame[1]!=0xd8||frame[len-2]!=0xff||frame[len-1]!=0xd9)return -1;
+  return int(len);
 }
 void closeVideo() {
   if(file)file.close(); if(seekIndex)seekIndex.close();
@@ -198,17 +215,17 @@ bool seekVideo(uint32_t target,bool resume) {
   if(!file||!frame||!canSeekVideo())return false;
   target=min(target,totalFrames-1);
   uint32_t at=0,start=target;
+  int len=0;
   if(seekIndex) {
-    uint32_t next=0;
-    if(!indexOffset(target,at) || (target+1<totalFrames && (!indexOffset(target+1,next)||next<=at||next-at>FRAME_MAX))) {fail("Invalid seek index");return false;}
+    len=readIndexedFrame(target);
   } else {
     if(!legacyCount)return false;
     uint32_t slot=target/legacyStride;if(slot>=legacyCount)return false;
     at=legacyOffsets[slot];start=slot*legacyStride;
+    if(!jump(at)){fail("Seek failed");return false;}
+    for(uint32_t i=start;i<target;++i){if(readFrame()<=0){fail("Seek frame invalid");return false;}if(i%16==0)delay(1);}
+    len=readFrame();
   }
-  if(!jump(at)){fail("Seek failed");return false;}
-  for(uint32_t i=start;i<target;++i){if(readFrame()<=0){fail("Seek frame invalid");return false;}if(i%16==0)delay(1);}
-  int len=readFrame();
   if(len<=0){fail("Seek frame invalid");return false;}
   lastLen=len;frameCount=target+1;
   if(!redrawVideo()){fail("JPEG decode failed");return false;}
@@ -226,14 +243,16 @@ bool tickVideo() {
   if(totalFrames&&frameCount>=totalFrames){if(due>=totalFrames){finishVideo();return true;}return false;}
   uint32_t target=totalFrames?min(due,totalFrames-1):due;
   if(target<frameCount)return false;
+  uint32_t readStart=micros();
 
   // MJPEG frames are independent. Jump straight to the frame now due, never
   // slow the media clock to compensate for display/SD decoding time.
-  if(target>frameCount && seekIndex){
-    uint32_t at;
-    if(!indexOffset(target,at)||at<=offset()||!jump(at)){fail("Playback index invalid");return true;}
-    droppedFrames+=target-frameCount;frameCount=target;
-  }else if(target>frameCount && legacyCount){
+  if(seekIndex){
+    int len=readIndexedFrame(target);
+    if(len<=0){fail("Invalid indexed JPEG frame");return true;}
+    droppedFrames+=target-frameCount;frameCount=target+1;lastLen=len;
+  }else{
+  if(target>frameCount && legacyCount){
     uint32_t slot=target/legacyStride,start=slot*legacyStride;
     if(slot<legacyCount&&start>frameCount){
       if(!jump(legacyOffsets[slot])){fail("Playback seek failed");return true;}
@@ -258,8 +277,10 @@ bool tickVideo() {
     lastLen=len;fresh=true;++reads;++frameCount;
     if(frameCount>target || reads>=8 || millis()-begin>=24)break;
   }
+  }
+  uint32_t drawStart=micros();
   if(!redrawVideo()){fail("JPEG decode failed");return true;}
-  ++renderedFrames;sampleFrame();
+  ++renderedFrames;sampleFrame(drawStart-readStart,micros()-drawStart);
   if(millis()-lastTimingLog>=5000){
     lastTimingLog=millis();Serial.printf("Video: %s / %s, full-frame %u.%u FPS (source %u), clock frame %u, next %u, rendered %u, skipped %u\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,videoFps,mediaClock.frame(lastTimingLog),frameCount,renderedFrames,droppedFrames);
   }

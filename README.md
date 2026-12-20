@@ -2,7 +2,7 @@
 
 An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320×480 panel (480×320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
 
-**Build status:** The owner confirmed v0.1.4 display/touch, v0.1.5 SD mounting, and v0.1.6 video/overlay playback work on their 4-inch board. v0.1.7 real-time playback is also confirmed working by the owner. v0.1.8 adds selectable playback sizes, experimental LCD SPI speeds and actual delivered frame-rate measurements. The nine Python converter tests pass. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and timing verification on the device.
+**Build status:** The owner confirmed v0.1.4 display/touch, v0.1.5 SD mounting, and v0.1.6 video/overlay playback work on their 4-inch board. v0.1.7 real-time playback is also confirmed working by the owner. v0.1.8 selectable playback sizes and 40 MHz video SPI were confirmed working. The owner measured 7.1 FPS Fit, 9.8 FPS Native, and 9.6 FPS Compact at 40 MHz with a 24 FPS source. v0.1.9 adds bulk indexed JPEG reads, half-resolution JPEG decoding, and read/decode+LCD timing logs. The nine Python converter tests pass. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and timing verification on the device.
 
 ## What is included
 
@@ -40,13 +40,13 @@ Playback follows elapsed wall-clock time instead of waiting for every frame to r
 ### Performance playback (4-inch board)
 
 Use a 24 FPS converted video with its matching .fps and .idx files. The player overlay has:
-- Top-right **Fit / Native / Compact**: cycle from 427x320 (default), to 320x240 (no upscaling), to 240x180.
-- Bottom-left **20 / 26 / 40 MHz**: choose the requested LCD SPI speed. 20 MHz is the known-good default; higher speeds are experimental. The actual divider may round the requested frequency.
-- Bottom-right: measured full-frame output FPS versus source FPS. Hide the overlay, let playback run for at least 5 seconds, then show the controls to read the last measured rate. The clipped overlay is intentionally excluded from the measurement. Serial Monitor also reports the measured rate and skipped-frame counters.
+- Top-right **Fit / Native / Compact / Half**: cycle from 427x320 (default), to 320x240 (no upscaling), to 240x180, to 160x120 (decoder half-scale, useful for benchmarking).
+- Bottom-left **20 / 26 / 40 MHz**: choose the requested LCD SPI speed. 40 MHz is now the playback default after the owner confirmed it works; boot and menus retain the known-good 20 MHz. The actual divider may round the requested frequency.
+- Bottom-right: measured full-frame output FPS versus source FPS. Hide the overlay, let playback run for at least 5 seconds, then show the controls to read the last measured rate. The clipped overlay is intentionally excluded from the measurement. Serial Monitor at 115200 reports a PERF line every ~2 seconds of unobscured playback: output FPS, average indexed seek/read time in microseconds, average JPEG decode plus LCD transfer time in microseconds, compressed JPEG bytes, and whether indexed or legacy playback is active.
 
-Try Native at 40 MHz, then Compact if actual FPS is still below 24. At 40 MHz the ideal RGB565 pixel-transfer ceilings are approximately 18.3, 32.6 and 57.9 FPS respectively, before JPEG decoding, SD reads and transfer overhead. 24 FPS is not guaranteed. Tearing may be reduced by faster updates but cannot be guaranteed eliminated without panel scan synchronization.
+Try Native at 40 MHz, then Compact and Half if actual FPS is still below 24. Half is a diagnostic mode; Compact still decodes every source pixel. The new indexed path reads the exact frame length given by consecutive offsets, verifies bounds and JPEG endpoints, and avoids the byte-wise legacy parser. At 40 MHz the ideal RGB565 pixel-transfer ceilings are approximately 18.3, 32.6 and 57.9 FPS respectively, before JPEG decoding, SD reads and transfer overhead. 24 FPS is not guaranteed. Tearing may be reduced by faster updates but cannot be guaranteed eliminated without panel scan synchronization.
 
-The LCD boots and menus run at the original safe clock; playback choices are retained only until reset. If higher speeds cause visual glitches or touch problems, press RESET, then use a lower speed. The known-good display, shared touch, SD initialization and non-DMA configuration are unchanged. Existing converted files are compatible.
+The LCD boots and menus run at the original safe clock; playback choices are retained only until reset. If playback causes visual glitches or touch problems, press RESET to restore the safe menu clock; choose a lower speed in the player. The known-good display, shared touch, SD initialization and non-DMA configuration are unchanged. Existing converted files are compatible.
 
 The .idx file enables immediate frame-accurate seeking and duration. Old two-file media can still play: when opening, the device scans JPEG boundaries to build a sparse seek table in up to 8 KiB of RAM. This can take a while for long videos; hold BOOT during the scan to skip it and play without scrubbing. No index is written to the card. For instant opening of long videos, use the updated Desktop converter. The physical BOOT button otherwise returns home.
 
@@ -79,4 +79,5 @@ The synthetic conversion test requires FFmpeg on PATH. A standalone C++ clock re
 ## SD card troubleshooting
 
 Open the Serial Monitor at 115200, open Videos, and tap Retry. A CMD0 response of 0x01 means the card responded independently of its filesystem. 0xFF means no response was observed; 0x00 or other values can indicate a bus or card communication issue. The firmware tries 8, 4 and 1 MHz, never formats the card, and prints the successful rate and capacity if mounted. Lower rates may limit video playback. If mounting fails, send the complete SD log.
+
 
