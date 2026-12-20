@@ -125,6 +125,7 @@ void initBoard() {
     if (abs(saved.x1-saved.x0) > 300 && abs(saved.y1-saved.y0) > 300) touchMap = saved;
   }
   Serial.println("LCD: initializing display only");
+  Serial.printf("LCD: DMA %s\n",(!CYD_40||CYD_LCD_DMA)?"enabled":"disabled");
   tft.init(); tft.setRotation(1);
 #if CYD_40
   // Match the proven diagnostic: GPIO27 high, no LovyanGFX PWM during boot.

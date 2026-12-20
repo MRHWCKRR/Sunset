@@ -18,6 +18,12 @@
 #define CYD_PANEL_RGB_ORDER CYD_ST7789
 #endif
 
+// Experimental DMA on the 4-inch board. Set to 0 and reflash if LCD,
+// touch or SD operation regresses; the original initialization is retained.
+#ifndef CYD_LCD_DMA
+#define CYD_LCD_DMA 1
+#endif
+
 #if CYD_40
 // The LCD already owns SPI2 and configured all three bus pins. The stock
 // XPT2046 init calls spi::init again, which was observed to stop LCD updates.
@@ -50,7 +56,7 @@ public:
     auto b = bus.config();
     b.spi_host = SPI2_HOST; b.spi_mode = 0; b.freq_write = CYD_40 ? 20000000 : 40000000;
     b.pin_sclk = 14; b.pin_mosi = 13; b.pin_miso = 12; b.pin_dc = 2;
-    b.dma_channel = CYD_40 ? 0 : 1;
+    b.dma_channel = CYD_40 ? CYD_LCD_DMA : 1;
 #if !CYD_40
     b.freq_read = 16000000; b.spi_3wire = false; b.use_lock = true;
 #endif
