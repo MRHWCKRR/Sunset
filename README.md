@@ -1,2 +1,60 @@
-# Sunset
-Lightweight CYD Operating system.
+# CYD Media OS 0.1.2 — 4-inch edition
+
+An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320×480 panel (480×320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
+
+**Build status:** Firmware v0.1.4 was uploaded successfully and the owner confirmed the display and OS were working on their 4-inch board. The shared XPT2046 driver now reuses LCD SPI without initializing it a second time. Boot shows blue, then green, then calibration or home. SD mounting is deferred until Files or Videos opens or Retry SD is used; SD and video playback still need physical testing. The seven converter tests passed including synthetic video conversion. The sample is a 45-frame, 15 fps video.
+
+## What is included
+
+Touch launcher, silent MJPEG player with pause/resume/replay, SD file browser, manually set clock, basic calculator, brightness adjustment and persistent touchscreen calibration. The clock does not have a battery-backed RTC; it starts from the last manually set time. Bluetooth audio, gallery, and network features are planned, not included in this release.
+
+## Build and flash from Arduino IDE
+
+1. Open **Boards Manager** and install `esp32 by Espressif Systems` (2.0.17 or 3.2.1). If needed, add `https://espressif.github.io/arduino-esp32/package_esp32_index.json` as an additional Boards Manager URL.
+2. Install **LovyanGFX** using Library Manager (1.3.1 used for the build attempt).
+3. Open `CYDMediaOS/CYDMediaOS.ino`. The `.cpp` and `.hpp` files must remain in the same folder.
+4. Select **ESP32 Dev Module**, 4MB flash, PSRAM disabled, default partition scheme. Start at upload speed 115200.
+5. Leave `CYD_40` set to `1` in `board.hpp` for your 4-inch board. This uses ST7796S, native 480×320 landscape, backlight GPIO27 and shared LCD/touch SPI. No manual display rotation changes are needed. If colors are reversed or swapped, try changing `CYD_PANEL_INVERT` or `CYD_PANEL_RGB_ORDER` respectively.
+6. Connect a USB-A to USB-C **data** cable, select the COM port, and upload. Do not attach external modules during initial testing. If connection fails, hold BOOT while upload starts, then release; RESET to reboot if necessary.
+
+Alternatively, install PlatformIO and run `pio run -e st7796_40` from this folder; use `pio run -e st7796_40 -t upload` to flash. These environments are configuration targets, not independently verified builds.
+
+## SD card and video
+
+For a graphical Windows converter, see [Sunset Dashboard](https://github.com/MRHWCKRR/Sunset-dashboard).
+
+Format a microSD card as FAT32, then create `/videos`. Copy the included `sd-card` folder contents into the root for a sample. On first boot tap the three calibration targets with the stylus; press the physical BOOT button from the home screen to recalibrate.
+
+On your computer install Python 3.9+ and FFmpeg. Run this from the project folder:
+
+```powershell
+python tools/convert.py "C:\Videos\movie.mp4" "C:\Videos\movie.mjpeg"
+```
+
+The converter scales and letterboxes videos to 320×240 to keep decoding costs low, encodes silent MJPEG, and writes a `.fps` sidecar. The firmware scales the image to fit the larger 480×320 screen, preserving aspect ratio. Copy **both** files to the card's `videos` folder. An absent `.fps` file defaults to 15 FPS. Use `--fps 24` to experiment with a higher rate; if the board can't keep up, convert at 15. Use `--quality 12` to reduce frame size (higher number means lower quality). Direct MP4 files are not supported. You can select subfolders or files from the Videos or Files app.
+
+While watching, tap anywhere to pause and expose controls. Tap Resume or Back. The physical BOOT button always returns home. Record any display, touch, SD or playback issues before attaching additional hardware.
+
+## Hardware validation
+
+Check the following on your board:
+
+- Splash/calibration screen is visible and text colors are correct.
+- After calibration, tap each home tile and confirm Back works; check edge touches.
+- Mount a FAT32 card; verify missing and empty card messages, Retry, and folder navigation.
+- Play sample video, pause/resume, replay and leave playback. Try a longer video at 15 fps before testing 24 fps.
+- Adjust brightness and reboot to verify the settings persist.
+
+During initial testing the 4-inch backlight always starts at full brightness, matching the known-good diagnostic. Changes made in Settings use Arduino PWM; persistent brightness at boot is deferred. The serial monitor at 115200 prints checkpoints for GPIO, settings, LCD, touch initialization, first UI draw and SD mount. On boot, expect blue for 1.2 seconds, green for 1.2 seconds, then calibration or home. If the screen goes black, report which colors appeared and the serial output.
+
+Pin assignments follow LCDWiki's ESP32-32E 4-inch documentation. LCD SPI: 14/13/12, CS15, DC2, BL27. Touch shares GPIO14/13/12 with LCD, CS33, IRQ36; LovyanGFX coordinates the shared SPI. SD uses GPIO18/23/19, CS5. Expansion chip select GPIO21 is held high. Speaker amplifier GPIO4 is held off.
+
+Reference: https://www.lcdwiki.com/index.php?title=4.0inch_ESP32-32E_Display
+
+## Converter tests
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+The synthetic conversion test requires FFmpeg on PATH.

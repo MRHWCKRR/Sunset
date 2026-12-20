@@ -1,0 +1,9 @@
+.pio/
+.vscode/
+__pycache__/
+*.py[cod]
+build/
+*.elf
+*.bin
+*.map
+.DS_Store
