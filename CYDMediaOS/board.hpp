@@ -94,6 +94,8 @@ public:
 extern BoardDisplay tft;
 extern Preferences prefs;
 extern bool sdReady;
+extern bool sdFastMode;
+extern uint32_t sdClockHz;
 extern uint8_t brightness;
 
 struct RawTouch { int a, b; };

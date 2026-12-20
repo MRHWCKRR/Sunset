@@ -3,6 +3,8 @@
 BoardDisplay tft;
 Preferences prefs;
 bool sdReady = false;
+bool sdFastMode = false;
+uint32_t sdClockHz = 0;
 uint8_t brightness = 180;
 TouchMap touchMap{250, 3800, 3800, 250, false};
 static SPIClass sdBus(VSPI);
@@ -76,7 +78,7 @@ static uint8_t probeCard() {
 }
 bool mountCard() {
   Serial.println("SD: mount started (VSPI, SCK18 MISO19 MOSI23 CS5)");
-  SD.end(); sdReady=false;
+  SD.end(); sdReady=false;sdClockHz=0;
   sdBus.end();
   pinMode(SD_CS,OUTPUT); digitalWrite(SD_CS,HIGH);
 #if CYD_40
@@ -86,14 +88,15 @@ bool mountCard() {
   delay(150);
   uint8_t r1=probeCard();
   Serial.printf("SD: CMD0 response 0x%02X (%s)\n",r1,r1==0x01?"card responding":"no valid idle response");
-  const uint32_t speeds[] = {8000000,4000000,1000000};
+  const uint32_t speeds[] = {20000000,8000000,4000000,1000000};
   for (uint32_t hz:speeds) {
+    if(!sdFastMode&&hz>8000000)continue;
     Serial.printf("SD: trying %u Hz\n",hz);
     // Explicitly disable formatting if the filesystem cannot be read.
     if (SD.begin(SD_CS,sdBus,hz,"/sd",5,false) && SD.cardType()!=CARD_NONE) {
       File root=SD.open("/");
       if (root && root.isDirectory()) {
-        root.close(); sdReady=true;
+        root.close(); sdReady=true;sdClockHz=hz;
         Serial.printf("SD: ready at %u Hz, %llu MiB\n",hz,(unsigned long long)(SD.cardSize()/(1024ULL*1024ULL)));
         return true;
       }

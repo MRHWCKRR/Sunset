@@ -161,7 +161,8 @@ static void calcKey(char k) {
 static void drawSettings() {
   header("Settings"); label("Brightness",13,59); button(13,76,45,38,"-"); button(262,76,45,38,"+");
   ui.fillRoundRect(66,85,188,20,6,CARD); ui.fillRoundRect(66,85,max(5,int(brightness)*188/255),20,6,ACCENT);
-  button(13,123,294,36,"Calibrate touch"); button(13,166,294,36,"Retry SD card");
+  button(13,123,294,36,"Calibrate touch"); button(13,166,142,36,"Retry SD card");
+  button(161,166,146,36,String(sdFastMode?"Fast SD":"Safe SD")+(sdReady?String(" (")+String(sdClockHz/1000000)+"M)":String("")));
   center(CYD_40?"ESP32-32E / ST7796 / 4.0":CYD_ST7789?"ESP32-32E / ST7789":"ESP32-32E / ILI9341",160,218,MUTED);
 }
 static void drawCalibrate() {
@@ -236,7 +237,7 @@ static void onTap(int x,int y) {
   if(screen==Screen::Clock&&y>=158&&y<200) {int offset=x<87?60:x<163?-60:x<238?1:-1;clockBaseMinutes=(timeMinutes()+offset+1440)%1440;clockBaseMs=millis();clockSet=true;prefs.putInt("clock",clockBaseMinutes);drawClock();return;}
   if(screen==Screen::Calculator&&x>=10&&x<314&&y>=95&&y<235){int r=(y-95)/35,c=(x-10)/76;if(r<4&&c<4){calcKey(keys[r][c][0]);drawCalculator();}return;}
   if(screen==Screen::Settings) {if(y>=76&&y<114){if(x<60)setBrightness(max(25,int(brightness)-25));else if(x>260)setBrightness(min(255,int(brightness)+25));drawSettings();}
-    else if(y>=123&&y<159)changeScreen(Screen::Calibrate);else if(y>=166&&y<202){cardChecked=true;mountCard();drawSettings();}return;}
+    else if(y>=123&&y<159)changeScreen(Screen::Calibrate);else if(y>=166&&y<202){if(x>=161)sdFastMode=!sdFastMode;cardChecked=true;mountCard();drawSettings();}return;}
 }
 static int extrapolate(int raw0,int raw1,int p0,int p1,int edge) { return raw0+(raw1-raw0)*(edge-p0)/(p1-p0); }
 static void calibrationTap(const RawTouch &raw) {
@@ -250,7 +251,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);changeScreen(Screen::Home);
 }
 void setup() {
-  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.11 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
+  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.12 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
   tft.initSharedTouch();
