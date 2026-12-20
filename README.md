@@ -2,11 +2,11 @@
 
 An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320×480 panel (480×320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
 
-**Build status:** The owner confirmed v0.1.4 display/touch and v0.1.5 SD mounting work on their 4-inch board. v0.1.6 adds a non-pausing player overlay, scrubbing, previous/next navigation, exact frame indexes, and a legacy seek scan. The nine Python converter tests pass, and Windows-generated 15/24 FPS indexes were independently verified. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and testing on the device.
+**Build status:** The owner confirmed v0.1.4 display/touch, v0.1.5 SD mounting, and v0.1.6 video/overlay playback work on their 4-inch board. v0.1.7 changes playback to a real-time media clock, skips overdue JPEG frames, caches seek index entries, and keeps pause/seek time independent of decoding time. The nine Python converter tests pass. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and timing verification on the device.
 
 ## What is included
 
-Touch launcher, silent MJPEG player with overlay controls, timeline seeking, previous/next and pause/resume/replay, SD file browser, manually set clock, basic calculator, brightness adjustment and persistent touchscreen calibration. The clock does not have a battery-backed RTC; it starts from the last manually set time. Bluetooth audio, gallery, and network features are planned, not included in this release.
+Touch launcher, real-time silent MJPEG player with overlay controls, timeline seeking, previous/next and pause/resume/replay, SD file browser, manually set clock, basic calculator, brightness adjustment and persistent touchscreen calibration. The clock does not have a battery-backed RTC; it starts from the last manually set time. Bluetooth audio, gallery, and network features are planned, not included in this release.
 
 ## Build and flash from Arduino IDE
 
@@ -35,6 +35,8 @@ The converter scales and letterboxes videos to 320×240 to keep decoding costs l
 
 While watching, tap the video to show the controls without pausing it. Tap the video again to hide the controls; they also disappear after 4.5 seconds of inactivity while playing. Use the back arrow at the top, play/pause and previous/next at the bottom. Previous/next wraps through videos in the current folder. Drag the position dot or tap the timeline; the preview displays the selected time (hours for hour-long videos). Playback temporarily pauses during a drag and resumes on release only if it was playing.
 
+Playback follows elapsed wall-clock time instead of waiting for every frame to render. When rendering falls behind, the player skips overdue frames so playback stays near the original duration. This trades smoothness for correct timing; 15 fps with smaller files can help on slower SD cards. Indexed media can jump directly to the current frame, while legacy files may need to read and discard intervening frames and can still lag if SD throughput is insufficient. Pause freezes the clock, and scrubbing re-anchors it. Serial timing counters show rendered and skipped frames every five seconds.
+
 The .idx file enables immediate frame-accurate seeking and duration. Old two-file media can still play: when opening, the device scans JPEG boundaries to build a sparse seek table in up to 8 KiB of RAM. This can take a while for long videos; hold BOOT during the scan to skip it and play without scrubbing. No index is written to the card. For instant opening of long videos, use the updated Desktop converter. The physical BOOT button otherwise returns home.
 
 Index format: little-endian CYI1 (4 ASCII bytes), source file length (uint32), FPS (uint32), frame count (uint32), then one uint32 byte offset per frame. Keep the .idx with its matching video and FPS sidecar. The player checks the header, file size, first/last offsets and target offset before seeking.
@@ -61,7 +63,7 @@ Reference: https://www.lcdwiki.com/index.php?title=4.0inch_ESP32-32E_Display
 python -m unittest discover -s tests -v
 ```
 
-The synthetic conversion test requires FFmpeg on PATH.
+The synthetic conversion test requires FFmpeg on PATH. A standalone C++ clock regression test is included at tests/test_playback_clock.cpp; compile it with a C++11 host compiler (for example g++ -std=c++11 tests/test_playback_clock.cpp -o test_clock) and run the executable. It is not yet run in this environment.
 
 ## SD card troubleshooting
 

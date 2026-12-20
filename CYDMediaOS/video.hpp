@@ -7,6 +7,7 @@ extern const char *videoError;
 extern uint32_t frameCount;
 extern uint32_t totalFrames;
 extern uint8_t videoFps;
+uint32_t videoPositionFrame();
 // Return false to skip the legacy index scan and play without seeking.
 using IndexProgress = bool (*)(uint32_t, uint32_t);
 bool openVideo(const String &path, IndexProgress progress = nullptr);

@@ -94,7 +94,7 @@ static String mediaTime(uint32_t frames) {
   else snprintf(buf,sizeof(buf),"%lu:%02lu",(unsigned long)(s/60),(unsigned long)(s%60));
   return String(buf);
 }
-static uint32_t shownFrame(){return scrubbing?scrubFrame:playback==Playback::Ended?totalFrames:frameCount?frameCount-1:0;}
+static uint32_t shownFrame(){return scrubbing?scrubFrame:videoPositionFrame();}
 static void drawPlayerTimeline(){
   ui.fillRect(0,160,320,46,BG);
   uint32_t at=shownFrame(); int x=16;
@@ -241,7 +241,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);changeScreen(Screen::Home);
 }
 void setup() {
-  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.6 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
+  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.7 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
   tft.initSharedTouch();
