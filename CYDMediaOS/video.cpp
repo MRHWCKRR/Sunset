@@ -30,18 +30,18 @@ static int sourceWidth=320,sourceHeight=240;
 static constexpr uint32_t safeClock = CYD_40 ? 20000000 : 40000000;
 static const uint32_t videoClocks[] = {20000000, 26000000, 40000000, 80000000};
 static const char *speedLabels[] = {"20 MHz", "26 MHz", "40 MHz", "80 MHz"};
-static const char *modeLabels[] = {"Fit", "Native", "Compact", "Half", "Native+", "Parallel", "Turbo", "Turbo+"};
+static const char *modeLabels[] = {"Fit", "Native", "Compact", "Half", "Native+", "Parallel", "Turbo", "Turbo+", "Boost"};
 static constexpr uint8_t defaultVideoSpeed=2, experimentalVideoSpeed=3;
 static uint8_t videoMode=CYD_JPEGDEC?7:5, videoSpeed=defaultVideoSpeed;
 static uint16_t measuredFps=0;
 static uint32_t sampleStart=0, sampleFrames=0;
-struct ReadTiming { uint32_t index=0,seek=0,io=0; };
-static uint64_t readUs=0, waitUs=0, drawUs=0, jpegBytes=0,indexUs=0,seekUs=0,ioUs=0;
+struct ReadTiming { uint32_t index=0,seek=0,io=0,bytes=0; };
+static uint64_t readUs=0, waitUs=0, drawUs=0, jpegBytes=0,indexUs=0,seekUs=0,ioUs=0,sdBytes=0;
 static uint64_t stripWaitUs=0,stripSubmitUs=0,stripCpuUs=0;
 static uint32_t stripSamples=0,fastSamples=0;
 static StripTiming latestStripTiming;
 static uint32_t prefetchedSamples=0, estimatedDrawUs=50000;
-static bool stripFailed=false,turboFailed=false;
+static bool stripFailed=false,turboFailed=false,boostFailed=false;
 static uint8_t *prefetchBuffer=nullptr;
 static SemaphoreHandle_t readRequest=nullptr, readReady=nullptr;
 static bool readPending=false, prefetchDisabled=false;
@@ -49,21 +49,22 @@ static uint32_t prefetchTarget=0, prefetchReadUs=0;
 static int prefetchResult=0;
 static ReadTiming prefetchTiming;
 static void drainPrefetch();
-static bool parallelMode(){return videoMode==5||videoMode==7;}
+static bool boostMode(){return videoMode==8;}
+static bool parallelMode(){return videoMode==5||videoMode==7||boostMode();}
 struct VideoRect { int x,y,w,h; float scale; };
 static VideoRect videoRect(){
   float fit=min(float(tft.width())/sourceWidth,float(tft.height())/sourceHeight);
-  float scale=videoMode==0?fit:min(fit,videoMode==3?0.5f:videoMode==2?0.75f:1.0f);
+  float scale=(videoMode==0||boostMode())?fit:min(fit,videoMode==3?0.5f:videoMode==2?0.75f:1.0f);
   int w=min(int(tft.width()),max(1,int(sourceWidth*scale+0.5f)));
   int h=min(int(tft.height()),max(1,int(sourceHeight*scale+0.5f)));
   return {(tft.width()-w)/2,(tft.height()-h)/2,w,h,scale};
 }
-static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=waitUs=drawUs=jpegBytes=indexUs=seekUs=ioUs=stripWaitUs=stripSubmitUs=stripCpuUs=0;prefetchedSamples=stripSamples=fastSamples=0;if(clear)measuredFps=0;}
+static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=waitUs=drawUs=jpegBytes=indexUs=seekUs=ioUs=sdBytes=stripWaitUs=stripSubmitUs=stripCpuUs=0;prefetchedSamples=stripSamples=fastSamples=0;if(clear)measuredFps=0;}
 static void sampleFrame(uint32_t readTime,uint32_t waitTime,uint32_t drawTime,bool prefetched,const ReadTiming &timing){
   // Overlay clipping renders fewer pixels; report only unobscured playback.
   if(overlay)return;
   ++sampleFrames;readUs+=readTime;waitUs+=waitTime;drawUs+=drawTime;jpegBytes+=lastLen;if(prefetched)++prefetchedSamples;
-  indexUs+=timing.index;seekUs+=timing.seek;ioUs+=timing.io;
+  indexUs+=timing.index;seekUs+=timing.seek;ioUs+=timing.io;sdBytes+=timing.bytes;
   if(latestStripTiming.valid){
     ++stripSamples;if(latestStripTiming.fast)++fastSamples;stripWaitUs+=latestStripTiming.dmaWait;stripSubmitUs+=latestStripTiming.submit;
     uint32_t spent=latestStripTiming.dmaWait+latestStripTiming.submit;
@@ -73,6 +74,7 @@ static void sampleFrame(uint32_t readTime,uint32_t waitTime,uint32_t drawTime,bo
   if(elapsed>=2000){
     measuredFps=uint16_t(uint64_t(sampleFrames)*10000/elapsed);
     Serial.printf("PERF: %s %s %u.%u FPS | read %u us (index %u seek %u IO %u) | wait %u us | decode+LCD %u us | JPEG %u bytes | prefetch %u/%u | SD %u MHz | %s\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,(unsigned)(readUs/sampleFrames),(unsigned)(indexUs/sampleFrames),(unsigned)(seekUs/sampleFrames),(unsigned)(ioUs/sampleFrames),(unsigned)(waitUs/sampleFrames),(unsigned)(drawUs/sampleFrames),(unsigned)(jpegBytes/sampleFrames),(unsigned)prefetchedSamples,(unsigned)sampleFrames,sdClockHz/1000000,indexedVideo?"indexed":"legacy");
+    if(indexedVideo)Serial.printf("SDIO: %s | file read %u bytes/frame | JPEG %u bytes/frame\n",boostMode()?"direct":"window",(unsigned)(sdBytes/sampleFrames),(unsigned)(jpegBytes/sampleFrames));
     if(stripSamples)Serial.printf("STRIP: %u MHz | CPU+other %u us | DMA wait %u us | submit %u us | %u/%u frames | JPEGDEC %u/%u\n",videoClocks[videoSpeed]/1000000,(unsigned)(stripCpuUs/stripSamples),(unsigned)(stripWaitUs/stripSamples),(unsigned)(stripSubmitUs/stripSamples),(unsigned)stripSamples,(unsigned)sampleFrames,(unsigned)fastSamples,(unsigned)stripSamples);
     resetSample(false);
   }
@@ -96,7 +98,7 @@ static void clearVideoMargins(){
 }
 void cycleVideoMode(){
   drainPrefetch();
-  videoMode=(videoMode+1)%(CYD_JPEGDEC?8:6);if(!CYD_40&&videoMode==1)videoMode=2;estimatedDrawUs=50000;
+  videoMode=(videoMode+1)%(CYD_JPEGDEC?9:6);if(!CYD_40&&videoMode==1)videoMode=2;estimatedDrawUs=50000;
   resetSample(true);clearVideoMargins();redrawVideo();
 }
 void cycleVideoSpeed(){
@@ -148,9 +150,13 @@ static bool openIndex(const String &path) {
 // compressed bytes sequentially; copy only the selected JPEG into its buffer.
 // Long or backward seeks still jump directly to the indexed byte offset.
 static bool readIndexedBytes(uint32_t at,uint8_t *dest,size_t len,ReadTiming &timing){
-  if(!readWindow){
-    uint32_t begin=micros();if(offset()!=at&&!jump(at))return false;timing.seek+=micros()-begin;
-    begin=micros();bool ok=file.read(dest,len)==len;timing.io+=micros()-begin;return ok;
+  if(boostMode()||!readWindow){
+    uint32_t begin=micros();if(file.position()!=at&&!jump(at))return false;timing.seek+=micros()-begin;
+    begin=micros();size_t got=file.read(dest,len);timing.io+=micros()-begin;timing.bytes+=got;
+    if(got==len)return true;
+    // A short direct read gets one retry through the original cache.
+    if(!readWindow)return false;
+    windowLen=0;
   }
   while(len){
     uint32_t end=windowStart+windowLen;
@@ -160,7 +166,7 @@ static bool readIndexedBytes(uint32_t at,uint8_t *dest,size_t len,ReadTiming &ti
       uint32_t begin=micros();if(file.position()!=start&&!jump(start))return false;timing.seek+=micros()-begin;
       windowStart=start;windowLen=0;
       size_t count=min(WINDOW_SIZE,size_t(videoBytes-start));
-      begin=micros();size_t got=file.read(readWindow,count);timing.io+=micros()-begin;
+      begin=micros();size_t got=file.read(readWindow,count);timing.io+=micros()-begin;timing.bytes+=got;
       if(got!=count||!got)return false;
       windowLen=got;
       if(at>=windowStart+windowLen)continue;
@@ -223,7 +229,7 @@ static void startPrefetch(uint32_t target){
 void closeVideo() {
   drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;prefetchDisabled=false;indexedVideo=false;estimatedDrawUs=50000;
   free(readWindow);readWindow=nullptr;windowStart=windowLen=videoBytes=indexBytes=0;
-  releaseVideoStrips();stripFailed=turboFailed=false;
+  releaseVideoStrips();stripFailed=turboFailed=boostFailed=false;
   if(file)file.close(); if(seekIndex)seekIndex.close();
   free(frame); frame=nullptr; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
   indexCacheCount=0;droppedFrames=renderedFrames=0;mediaClock.start(0,15,millis(),false);
@@ -339,6 +345,12 @@ bool redrawVideo() {
     tft.setClipRect(0,top,tft.width(),bottom-top);
   }
   VideoRect r=videoRect();
+  // Boost also scales small JPEGs with nearest-neighbor strip DMA.
+  // Preserve the old Turbo+ path for native resolution comparisons.
+  if(boostMode()&&!overlay&&!boostFailed&&r.scale>=1.0f&&r.scale<=2.0f){
+    if(drawTurboScaled(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,r.w,r.h,latestStripTiming))return true;
+    boostFailed=true;releaseVideoStrips();Serial.println("Video: Boost renderer unavailable; using normal renderer");
+  }
   // Only full, unclipped Native+ frames use strip DMA; normal Native and
   // the overlay use the tested original renderer for comparison and safety.
   if(videoMode>=4&&r.scale==1.0f&&!overlay&&!stripFailed){
