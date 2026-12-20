@@ -5,6 +5,8 @@ Preferences prefs;
 bool sdReady = false;
 uint8_t brightness = 180;
 TouchMap touchMap{250, 3800, 3800, 250, false};
+static SPIClass sdBus(VSPI);
+static constexpr int SD_CS = 5;
 
 // The touch controller's separate physical bus is bit-banged so the LCD (HSPI)
 // and SD (VSPI) can keep their hardware SPI buses simultaneously.
@@ -50,12 +52,57 @@ void setBrightness(uint8_t value) {
 #endif
   prefs.putUChar("brightness", value);
 }
+// A read-only protocol check (CMD0 resets the card's SPI state, not its data).
+// R1=0x01 means the card is responding before FAT32 is even involved.
+static uint8_t probeCard() {
+  const uint8_t cmd0[] = {0x40,0,0,0,0,0x95};
+  uint8_t r1 = 0xff;
+  sdBus.beginTransaction(SPISettings(250000, MSBFIRST, SPI_MODE0));
+  for (int attempt=0; attempt<3; ++attempt) {
+    digitalWrite(SD_CS,HIGH);
+    for (int i=0;i<12;++i) sdBus.transfer(0xff);
+    digitalWrite(SD_CS,LOW);
+    for (uint8_t b:cmd0) sdBus.transfer(b);
+    for (int i=0;i<16;++i) {
+      r1=sdBus.transfer(0xff);
+      if (!(r1&0x80)) break;
+    }
+    digitalWrite(SD_CS,HIGH); sdBus.transfer(0xff);
+    if (r1==0x01) break;
+    delay(20);
+  }
+  sdBus.endTransaction();
+  return r1;
+}
 bool mountCard() {
-  Serial.println("SD: mount started");
-  SD.end(); digitalWrite(5, HIGH);
-  SPI.begin(18, 19, 23, 5);
-  sdReady = SD.begin(5, SPI, 16000000);
-  Serial.println(sdReady ? "SD: ready" : "SD: unavailable"); return sdReady;
+  Serial.println("SD: mount started (VSPI, SCK18 MISO19 MOSI23 CS5)");
+  SD.end(); sdReady=false;
+  sdBus.end();
+  pinMode(SD_CS,OUTPUT); digitalWrite(SD_CS,HIGH);
+#if CYD_40
+  pinMode(21,OUTPUT); digitalWrite(21,HIGH); // Other device on this bus stays deselected.
+#endif
+  sdBus.begin(18,19,23,-1); // Manual chip select; no hardware SS ownership.
+  delay(150);
+  uint8_t r1=probeCard();
+  Serial.printf("SD: CMD0 response 0x%02X (%s)\n",r1,r1==0x01?"card responding":"no valid idle response");
+  const uint32_t speeds[] = {8000000,4000000,1000000};
+  for (uint32_t hz:speeds) {
+    Serial.printf("SD: trying %u Hz\n",hz);
+    // Explicitly disable formatting if the filesystem cannot be read.
+    if (SD.begin(SD_CS,sdBus,hz,"/sd",5,false) && SD.cardType()!=CARD_NONE) {
+      File root=SD.open("/");
+      if (root && root.isDirectory()) {
+        root.close(); sdReady=true;
+        Serial.printf("SD: ready at %u Hz, %llu MiB\n",hz,(unsigned long long)(SD.cardSize()/(1024ULL*1024ULL)));
+        return true;
+      }
+      if (root) root.close();
+    }
+    SD.end(); digitalWrite(SD_CS,HIGH); delay(100);
+  }
+  Serial.println("SD: unavailable; check CMD0 response and mount log");
+  return false;
 }
 void initBoard() {
   Serial.println("Board: configuring GPIO");

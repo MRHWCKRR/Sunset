@@ -2,7 +2,7 @@
 
 An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320×480 panel (480×320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
 
-**Build status:** Firmware v0.1.4 was uploaded successfully and the owner confirmed the display and OS were working on their 4-inch board. The shared XPT2046 driver now reuses LCD SPI without initializing it a second time. Boot shows blue, then green, then calibration or home. SD mounting is deferred until Files or Videos opens or Retry SD is used; SD and video playback still need physical testing. The seven converter tests passed including synthetic video conversion. The sample is a 45-frame, 15 fps video.
+**Build status:** Firmware v0.1.4 was uploaded successfully and the owner confirmed the display and OS were working on their 4-inch board. The shared XPT2046 driver now reuses LCD SPI without initializing it a second time. Boot shows blue, then green, then calibration or home. SD mounting is deferred until Files or Videos opens or Retry SD is used. The owner reported FAT32 mounting failed in v0.1.4. v0.1.5 explicitly initializes VSPI with software CS, prints a CMD0 card response, and tries 8, 4 and 1 MHz without formatting the card. SD and video playback still need physical testing. The seven converter tests passed including synthetic video conversion. The sample is a 45-frame, 15 fps video.
 
 ## What is included
 
@@ -23,7 +23,7 @@ Alternatively, install PlatformIO and run `pio run -e st7796_40` from this folde
 
 For a graphical Windows converter, see [Sunset Dashboard](https://github.com/MRHWCKRR/Sunset-dashboard).
 
-Format a microSD card as FAT32, then create `/videos`. Copy the included `sd-card` folder contents into the root for a sample. On first boot tap the three calibration targets with the stylus; press the physical BOOT button from the home screen to recalibrate.
+Format a microSD card as FAT32, then create `/videos`. Copy the included `sd-card` folder contents into the root for a sample (the card should contain `/videos/sample.mjpeg` and `/videos/sample.fps`, not `/sd-card/videos`). On first boot tap the three calibration targets with the stylus; press the physical BOOT button from the home screen to recalibrate.
 
 On your computer install Python 3.9+ and FFmpeg. Run this from the project folder:
 
@@ -58,3 +58,7 @@ python -m unittest discover -s tests -v
 ```
 
 The synthetic conversion test requires FFmpeg on PATH.
+
+## SD card troubleshooting
+
+Open the Serial Monitor at 115200, open Videos, and tap Retry. A CMD0 response of 0x01 means the card responded independently of its filesystem. 0xFF means no response was observed; 0x00 or other values can indicate a bus or card communication issue. The firmware tries 8, 4 and 1 MHz, never formats the card, and prints the successful rate and capacity if mounted. Lower rates may limit video playback. If mounting fails, send the complete SD log.
