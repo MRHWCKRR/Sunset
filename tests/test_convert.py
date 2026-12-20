@@ -6,6 +6,7 @@ import unittest
 import shutil
 import importlib.util
 import io
+import struct
 
 CONVERTER = pathlib.Path(__file__).resolve().parents[1] / 'tools' / 'convert.py'
 
@@ -47,6 +48,17 @@ class ConverterTests(unittest.TestCase):
             self.assertIn('Input file does not exist', result.stderr)
             self.assertFalse(target.exists())
 
+    def test_does_not_overwrite_existing_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / 'input.mp4'
+            target = pathlib.Path(tmp) / 'out.mjpeg'
+            source.write_bytes(b'placeholder')
+            target.with_suffix('.idx').write_bytes(b'sentinel')
+            result = self.run_tool(source, target)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(target.with_suffix('.idx').read_bytes(), b'sentinel')
+            self.assertFalse(target.exists())
+
     def test_rejects_unsupported_rate(self):
         result = self.run_tool('input.mp4', 'out.mjpeg', '--fps', '60')
         self.assertNotEqual(result.returncode, 0)
@@ -65,6 +77,25 @@ class ConverterTests(unittest.TestCase):
             self.assertTrue(raw.endswith(b'\xff\xd9'))
             self.assertEqual(load_converter().validate_mjpeg(io.BytesIO(raw)), 24)
             self.assertIn('24', target.with_suffix('.fps').read_text())
+            index = target.with_suffix('.idx').read_bytes()
+            self.assertEqual(struct.unpack_from('<4sIII', index), (b'CYI1', len(raw), 24, 24))
+            offsets = struct.unpack_from('<24I', index, 16)
+            self.assertEqual(offsets[0], 0)
+            self.assertEqual(list(offsets), sorted(set(offsets)))
+            for i, start in enumerate(offsets):
+                end = offsets[i+1] if i+1 < len(offsets) else len(raw)
+                self.assertEqual(load_converter().validate_mjpeg(io.BytesIO(raw[start:end])), 1)
+
+    def test_index_preserves_exact_offsets_for_variable_size_frames(self):
+        module = load_converter()
+        frame = b'\xff\xd8\xff\xda\x00\x02\x01\xff\xd9'
+        longer = b'\xff\xd8\xff\xe0\x00\x04\xff\xd9' + frame[2:]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'video.mjpeg'
+            idx = path.with_suffix('.idx')
+            path.write_bytes(frame + longer + frame)
+            self.assertEqual(module.write_index(path, idx, 15), 3)
+            self.assertEqual(struct.unpack('<4s6I', idx.read_bytes()), (b'CYI1', len(frame)*2+len(longer), 15, 3, 0, len(frame), len(frame)+len(longer)))
 
 if __name__ == '__main__':
     unittest.main()

@@ -4,11 +4,12 @@ import argparse
 import pathlib
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 
 
-def validate_mjpeg(stream):
+def validate_mjpeg(stream, index=None):
     """Validate frame boundaries, including JPEG segments with embedded marker bytes."""
     count = 0
     while True:
@@ -36,6 +37,8 @@ def validate_mjpeg(stream):
                 continue
             if marker == 0xd9 and entropy:
                 stream.seek(start + p)
+                if index is not None:
+                    index.write(struct.pack('<I', start))
                 count += 1
                 finished = True
                 break
@@ -52,6 +55,21 @@ def validate_mjpeg(stream):
             raise ValueError('Truncated or oversized MJPEG frame (64 KiB limit)')
 
 
+def write_index(video, output, fps):
+    """Write CYI1: magic, source byte size, FPS, frame count, uint32 offsets."""
+    size = video.stat().st_size
+    if not 0 < size <= 0xffffffff or fps not in (15, 24):
+        raise ValueError('Invalid video size or frame rate')
+    with video.open('rb') as stream, output.open('xb') as index:
+        index.write(struct.pack('<4sIII', b'CYI1', size, fps, 0))
+        frames = validate_mjpeg(stream, index)
+        if not frames:
+            raise ValueError('Empty video stream')
+        index.seek(12)
+        index.write(struct.pack('<I', frames))
+        return frames
+
+
 def main():
     parser = argparse.ArgumentParser(description='Convert video to 320x240 MJPEG for CYD Media OS.')
     parser.add_argument('source', type=pathlib.Path)
@@ -64,8 +82,8 @@ def main():
         parser.error('Input file does not exist')
     if args.output.suffix.lower() != '.mjpeg':
         parser.error('Output must end in .mjpeg')
-    if args.output.exists() or args.output.with_suffix('.fps').exists():
-        parser.error('Output or its .fps sidecar already exists; choose a new filename')
+    if any(p.exists() for p in (args.output, args.output.with_suffix('.fps'), args.output.with_suffix('.idx'))):
+        parser.error('Output or a sidecar already exists; choose a new filename')
     if not args.output.parent.is_dir():
         parser.error('Output folder does not exist')
     ffmpeg = shutil.which(args.ffmpeg)
@@ -84,18 +102,28 @@ def main():
             parser.exit(1, 'Conversion produced no video frames\n')
         # Verify the exact framing that the ESP32 accepts; memory is bounded.
         try:
-            with staged.open('rb') as stream:
-                frames = validate_mjpeg(stream)
+            staged_index = pathlib.Path(tmp) / 'video.idx'
+            frames = write_index(staged, staged_index, args.fps)
         except ValueError as exc:
             parser.exit(1, f'{exc}; try increasing --quality number\n')
         if frames == 0:
             parser.exit(1, 'Empty video stream\n')
         # Exclusive creation prevents unintentionally overwriting existing media.
-        with args.output.open('xb') as out, staged.open('rb') as src:
-            shutil.copyfileobj(src, out)
-        with args.output.with_suffix('.fps').open('x', encoding='ascii') as sidecar:
-            sidecar.write(f'{args.fps}\n')
-    print(f'Converted {frames} frames to {args.output}; copy it and its .fps file to /videos on the SD card.')
+        owned = []
+        try:
+            for target, source in ((args.output, staged), (args.output.with_suffix('.idx'), staged_index)):
+                with target.open('xb') as out:
+                    owned.append(target)
+                    with source.open('rb') as src:
+                        shutil.copyfileobj(src, out)
+            with args.output.with_suffix('.fps').open('x', encoding='ascii') as sidecar:
+                owned.append(args.output.with_suffix('.fps'))
+                sidecar.write(f'{args.fps}\n')
+        except OSError as exc:
+            for target in owned:
+                target.unlink(missing_ok=True)
+            parser.exit(1, f'Unable to save output: {exc}\n')
+    print(f'Converted {frames} frames to {args.output}; copy .mjpeg, .fps and .idx to /videos on the SD card.')
 
 
 if __name__ == '__main__':

@@ -12,6 +12,8 @@ static Screen playerReturn = Screen::Videos;
 static const uint16_t BG=0x0862, CARD=0x1927, LINE=0x29CA, WHITE=0xF79E, MUTED=0x9D14, ACCENT=0x5DFF;
 static bool touchDown = false, bootDown = false;
 static bool cardChecked = false;
+static bool playerControls = false, scrubbing = false, resumeAfterScrub = false;
+static uint32_t scrubFrame=0, lastControlAction=0, lastTimelineDraw=0, lastScrubRead=0;
 static uint32_t lastClock = 0;
 static String folder = "/", currentVideo, notice;
 struct Entry { String name, path; bool dir; };
@@ -86,11 +88,45 @@ static void drawBrowser() {
   if(truncated) label("120+",278,50,MUTED);
   if(notice.length()) { ui.fillRect(0,181,320,22,BG); center(shortName(notice,45),160,192,ACCENT); }
 }
+static String mediaTime(uint32_t frames) {
+  uint32_t s=frames/videoFps;char buf[20];
+  if(s>=3600 || totalFrames/videoFps>=3600) snprintf(buf,sizeof(buf),"%lu:%02lu:%02lu",(unsigned long)(s/3600),(unsigned long)(s/60%60),(unsigned long)(s%60));
+  else snprintf(buf,sizeof(buf),"%lu:%02lu",(unsigned long)(s/60),(unsigned long)(s%60));
+  return String(buf);
+}
+static uint32_t shownFrame(){return scrubbing?scrubFrame:playback==Playback::Ended?totalFrames:frameCount?frameCount-1:0;}
+static void drawPlayerTimeline(){
+  ui.fillRect(0,160,320,46,BG);
+  uint32_t at=shownFrame(); int x=16;
+  if(totalFrames)x+=int(uint64_t(min(at,totalFrames))*288/totalFrames);
+  ui.fillRoundRect(16,181,288,5,2,LINE);
+  if(totalFrames){if(x>16)ui.fillRoundRect(16,181,x-16,5,2,ACCENT);ui.fillCircle(x,183,scrubbing?6:4,WHITE);}
+  if(scrubbing){int tx=constrain(x,38,282);ui.fillRoundRect(tx-35,162,70,16,4,CARD);center(mediaTime(scrubFrame),tx,170,WHITE);}
+  else if(playback==Playback::Error)center(shortName(String(videoError),38),160,170,WHITE);
+  else if(!canSeekVideo())center("Seeking unavailable",160,170,MUTED);
+  label(mediaTime(at),16,192,MUTED);String end=totalFrames?mediaTime(totalFrames):String("--:--");
+  ui.setTextDatum(lgfx::textdatum_t::top_right);ui.setTextColor(MUTED);ui.setTextSize(1);ui.drawString(end.c_str(),304,192);
+  lastTimelineDraw=millis();
+}
 static void drawPlayerOverlay() {
-  ui.fillRoundRect(28,74,264,92,9,CARD);
-  center(playback==Playback::Paused?"Paused":String(videoError),160,91,WHITE,1);
-  button(42,112,105,42,"Back",LINE);
-  button(173,112,105,42,playback==Playback::Paused?"Resume":"Replay",ACCENT,BG);
+  playerControls=true;setVideoOverlay(true);
+  ui.fillRect(0,0,320,34,BG);button(6,4,38,26,"<",CARD);
+  String name=currentVideo.substring(currentVideo.lastIndexOf('/')+1);if(isVideo(name))name.remove(name.length()-6);
+  center(shortName(name,32),160,17,WHITE);
+  drawPlayerTimeline();ui.fillRect(0,206,320,34,BG);
+  ui.fillRoundRect(80,207,42,30,7,CARD);ui.fillTriangle(111,214,111,230,96,222,WHITE);ui.fillRect(91,214,3,16,WHITE);
+  ui.fillRoundRect(140,207,40,30,7,ACCENT);
+  if(playback==Playback::Playing){ui.fillRect(153,214,4,16,BG);ui.fillRect(163,214,4,16,BG);}
+  else ui.fillTriangle(155,213,155,231,169,222,BG);
+  ui.fillRoundRect(198,207,42,30,7,CARD);ui.fillTriangle(209,214,209,230,224,222,WHITE);ui.fillRect(226,214,3,16,WHITE);
+}
+static void hidePlayerOverlay(){playerControls=false;setVideoOverlay(false);}
+static bool indexingProgress(uint32_t at,uint32_t bytes){
+  uint32_t pct=bytes?uint64_t(at)*100/bytes:0;
+  ui.fillRect(8,83,304,77,BG);center("Preparing seek timeline",160,98,WHITE,2);
+  ui.fillRoundRect(30,124,260,8,4,LINE);if(pct)ui.fillRoundRect(30,124,int(pct*260/100),8,4,ACCENT);
+  center(String(pct)+"%  -  BOOT to skip",160,146,MUTED);
+  return digitalRead(0)!=LOW;
 }
 static void drawClock() {
   header("Clock"); center(timeString(),160,95,WHITE,4);
@@ -139,12 +175,44 @@ static void changeScreen(Screen next) {
     default:break;
   }
 }
-static void playSelected(const String &path) { if(screen!=Screen::Player) playerReturn=screen;currentVideo=path;screen=Screen::Player; if(!openVideo(path))drawPlayerOverlay(); }
+static void playSelected(const String &path) {
+  if(screen!=Screen::Player)playerReturn=screen;
+  currentVideo=path;screen=Screen::Player;scrubbing=false;playerControls=false;
+  ui.fillScreen(TFT_BLACK);
+  bool ok=openVideo(path,indexingProgress);lastControlAction=millis();
+  if(!ok)drawPlayerOverlay();
+  // The BOOT key can skip a legacy scan; do not also interpret it as Home.
+  if(digitalRead(0)==LOW)bootDown=true;
+}
+static void stepVideo(int direction){
+  if(entries.empty())return;
+  int start=-1;for(size_t i=0;i<entries.size();++i)if(entries[i].path==currentVideo){start=int(i);break;}
+  int n=int(entries.size());if(start<0)start=direction>0?n-1:0;
+  for(int i=1;i<=n;++i){int k=(start+direction*i+n)%n;if(!entries[k].dir&&isVideo(entries[k].name)){
+    String next=entries[k].path;page=size_t(k)/4;playSelected(next);drawPlayerOverlay();return;}}
+}
+static void updateScrub(int x){
+  uint32_t next=uint64_t(constrain(x,16,304)-16)*totalFrames/288;
+  if(scrubFrame!=next){scrubFrame=next;drawPlayerTimeline();}
+}
 static void onTap(int x,int y) {
   if(screen==Screen::Player) {
-    if(playback==Playback::Playing) {setPaused(true);drawPlayerOverlay();return;}
-    if(y>=108&&y<=165) {if(x>=35&&x<=150){closeVideo();screen=playerReturn;drawBrowser();return;}
-      if(x>=169&&x<=290){if(playback==Playback::Paused){setPaused(false);ui.fillScreen(TFT_BLACK);}else playSelected(currentVideo);}}
+    lastControlAction=millis();
+    if(!playerControls){drawPlayerOverlay();return;}
+    if(y<34&&x<50){closeVideo();screen=playerReturn;playerControls=scrubbing=false;drawBrowser();return;}
+    if(y>=170&&y<193&&x>=8&&x<=312&&canSeekVideo()&&playback!=Playback::Error){
+      scrubbing=true;resumeAfterScrub=playback==Playback::Playing;setPaused(true);scrubFrame=uint64_t(constrain(x,16,304)-16)*totalFrames/288;drawPlayerOverlay();return;
+    }
+    if(y>=204){
+      if(x>=70&&x<=130)stepVideo(-1);
+      else if(x>=131&&x<=189){
+        if(playback==Playback::Playing)setPaused(true);
+        else if(playback==Playback::Paused)setPaused(false);
+        else if(playback==Playback::Ended&&totalFrames){if(!seekVideo(0,true))playSelected(currentVideo);}
+        else playSelected(currentVideo);
+        drawPlayerOverlay();
+      }else if(x>=190&&x<=250)stepVideo(1);
+    }else if(y>=34&&y<160&&(playback==Playback::Playing||playback==Playback::Paused))hidePlayerOverlay();
     return;
   }
   if(screen!=Screen::Home&&y<43&&x<51){changeScreen(Screen::Home);return;}
@@ -173,7 +241,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);changeScreen(Screen::Home);
 }
 void setup() {
-  Serial.begin(115200);delay(100);Serial.println("CYD OS 0.1.5 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
+  Serial.begin(115200);delay(100);Serial.println("Sunset OS 0.1.6 booting");initBoard();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
   tft.initSharedTouch();
@@ -189,8 +257,12 @@ void loop() {
   bool boot=digitalRead(0)==LOW;if(boot&&!bootDown){if(screen==Screen::Calibrate)changeScreen(Screen::Home);else if(screen==Screen::Home)changeScreen(Screen::Calibrate);else changeScreen(Screen::Home);}bootDown=boot;
   RawTouch raw;bool physicalDown=digitalRead(36)==LOW;
   if(physicalDown&&!touchDown&&readRawTouch(raw)) {touchDown=true;if(screen==Screen::Calibrate)calibrationTap(raw);else {int x,y;mapTouch(raw,x,y);Serial.printf("Touch: raw %d, %d -> %d, %d\n",raw.a,raw.b,x,y);onTap(x,y);}}
-  if(!physicalDown)touchDown=false;
-  if(screen==Screen::Player && playback==Playback::Playing){tickVideo();if(playback==Playback::Ended||playback==Playback::Error)drawPlayerOverlay();}
+  if(screen==Screen::Player&&scrubbing&&physicalDown&&millis()-lastScrubRead>=40){lastScrubRead=millis();if(readRawTouch(raw)){int x,y;mapTouch(raw,x,y);updateScrub(x);}}
+  if(!physicalDown){touchDown=false;if(screen==Screen::Player&&scrubbing){scrubbing=false;seekVideo(scrubFrame,resumeAfterScrub);lastControlAction=millis();drawPlayerOverlay();}}
+  if(screen==Screen::Player){
+    if(playback==Playback::Playing){tickVideo();if(playback==Playback::Ended||playback==Playback::Error){lastControlAction=millis();drawPlayerOverlay();}}
+    if(playerControls&&!scrubbing && playback==Playback::Playing){if(millis()-lastControlAction>=4500)hidePlayerOverlay();else if(millis()-lastTimelineDraw>=300)drawPlayerTimeline();}
+  }
   if((screen==Screen::Clock||screen==Screen::Home)&&millis()-lastClock>1000){lastClock=millis();static int lastMinute=-1;int m=timeMinutes();if(m!=lastMinute){lastMinute=m;if(screen==Screen::Clock)drawClock();else drawHome();}}
   delay(3);
 }

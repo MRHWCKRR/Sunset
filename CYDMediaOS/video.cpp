@@ -2,75 +2,169 @@
 
 Playback playback = Playback::Idle;
 const char *videoError = "";
-uint32_t frameCount = 0;
-static File file;
+uint32_t frameCount = 0, totalFrames = 0;
+uint8_t videoFps = 15;
+static File file, seekIndex;
 static constexpr size_t FRAME_MAX = 65536;
+static constexpr uint32_t INDEX_HEADER = 16, LEGACY_CAP = 2048;
+static uint32_t legacyOffsets[LEGACY_CAP], legacyCount = 0, legacyStride = 16;
 static uint8_t *frame = nullptr;
 static uint8_t input[2048];
-static size_t pos = 0, used = 0;
+static size_t pos = 0, used = 0, lastLen = 0;
 static uint32_t nextFrame = 0, interval = 66667;
+static bool overlay = false;
 
 static int getByte() {
   if (pos == used) { int n = file.read(input, sizeof(input)); if (n <= 0) return -1; used = n; pos = 0; }
   return input[pos++];
 }
+static uint32_t offset() { return uint32_t(file.position() - used + pos); }
+static bool jump(uint32_t at) { pos = used = 0; return file.seek(at); }
+static uint32_t le32(const uint8_t *b) { return uint32_t(b[0]) | uint32_t(b[1])<<8 | uint32_t(b[2])<<16 | uint32_t(b[3])<<24; }
+static bool indexOffset(uint32_t at, uint32_t &out) {
+  uint8_t bytes[4];
+  if (!seekIndex || uint64_t(INDEX_HEADER)+uint64_t(at)*4+4 > seekIndex.size() ||
+      !seekIndex.seek(INDEX_HEADER+at*4) || seekIndex.read(bytes,4)!=4) return false;
+  out=le32(bytes); return out < file.size();
+}
+static bool openIndex(const String &path) {
+  seekIndex=SD.open(path);
+  uint8_t h[INDEX_HEADER];
+  if (!seekIndex || seekIndex.isDirectory() || seekIndex.read(h,sizeof(h))!=sizeof(h) ||
+      memcmp(h,"CYI1",4)!=0 || le32(h+4)!=file.size() || le32(h+8)!=videoFps) {
+    if(seekIndex)seekIndex.close(); return false;
+  }
+  uint32_t count=le32(h+12), first=0,last=0;
+  if (!count || uint64_t(INDEX_HEADER)+uint64_t(count)*4 != seekIndex.size() ||
+      !indexOffset(0,first) || first!=0 || !indexOffset(count-1,last) ||
+      (count>1 && last==0) || file.size()-last>FRAME_MAX) {
+    seekIndex.close(); return false;
+  }
+  totalFrames=count; return true;
+}
 void closeVideo() {
-  if (file) file.close(); free(frame); frame = nullptr; pos = used = 0; playback = Playback::Idle;
+  if(file)file.close(); if(seekIndex)seekIndex.close();
+  free(frame); frame=nullptr; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
+  playback=Playback::Idle; overlay=false; tft.clearClipRect();
 }
-static void stop(Playback state, const char *message) {
-  closeVideo(); playback = state; videoError = message;
+static void fail(const char *message) {
+  closeVideo(); playback=Playback::Error; videoError=message;
 }
-bool openVideo(const String &path) {
-  closeVideo(); frameCount = 0; videoError = "";
-  if (!sdReady) { stop(Playback::Error, "SD card unavailable"); return false; }
-  String ratePath = path.substring(0, path.lastIndexOf('.')) + ".fps";
-  File rate = SD.open(ratePath); int fps = 15;
-  if (rate) { char buf[8] = {}; size_t n = rate.readBytes(buf, sizeof(buf)-1); rate.close(); buf[n] = 0;
-    if (atoi(buf) == 24) fps = 24; }
-  interval = 1000000UL / fps;
-  file = SD.open(path); if (!file || file.isDirectory() || !file.size()) { stop(Playback::Error, "Cannot open video"); return false; }
-  frame = static_cast<uint8_t *>(malloc(FRAME_MAX));
-  if (!frame) { stop(Playback::Error, "Not enough memory"); return false; }
-  tft.fillScreen(TFT_BLACK); nextFrame = micros(); playback = Playback::Playing; return true;
+// Read exactly one JPEG, respecting segment lengths and stuffed entropy bytes.
+// 0 = clean EOF, -1 = malformed/truncated frame, positive = bytes in frame.
+static int readFrame() {
+  int first=getByte(); if(first<0)return 0;
+  int second=getByte(); if(first!=0xff||second!=0xd8)return -1;
+  frame[0]=0xff; frame[1]=0xd8;
+  size_t len=2; bool entropy=false;
+  auto take=[&]()->int { if(len>=FRAME_MAX)return -1; int c=getByte();if(c>=0)frame[len++]=c;return c; };
+  while(len<FRAME_MAX) {
+    int c=take();if(c<0)break;
+    if(entropy){if(c!=0xff)continue;}else if(c!=0xff)break;
+    do{c=take();}while(c==0xff);
+    if(c<0)break;
+    if(entropy&&(c==0||(c>=0xd0&&c<=0xd7)))continue;
+    if(entropy&&c==0xd9)return int(len);
+    if(c==0||c==0xd8||c==0xd9||(c>=0xd0&&c<=0xd7))break;
+    int hi=take(),lo=take();if(hi<0||lo<0)break;
+    int segment=(hi<<8)|lo;if(segment<2||len+segment-2>FRAME_MAX)break;
+    bool complete=true;for(int i=2;i<segment;++i){if(take()<0){complete=false;break;}}
+    if(!complete)break;entropy=c==0xda;
+  }
+  return -1;
+}
+// Old two-file videos still work: scan once on open, using an adaptive
+// sparse index capped at 8 KiB, and never write or modify the user's card.
+static bool buildLegacy(IndexProgress progress) {
+  legacyCount=0; legacyStride=16; uint32_t count=0, lastUpdate=0;
+  for(;;){
+    uint32_t at=offset();
+    if(progress && (count==0 || millis()-lastUpdate>=200)) {
+      lastUpdate=millis(); if(!progress(at,file.size())){legacyCount=0;return false;}
+    }
+    int len=readFrame();
+    if(len==0)break;
+    if(len<0){legacyCount=0;return false;}
+    if(count%legacyStride==0) {
+      if(legacyCount==LEGACY_CAP){
+        for(uint32_t i=0;i<LEGACY_CAP/2;++i)legacyOffsets[i]=legacyOffsets[i*2];
+        legacyCount=LEGACY_CAP/2;legacyStride*=2;
+      }
+      if(count%legacyStride==0)legacyOffsets[legacyCount++]=at;
+    }
+    ++count;
+    if(count%16==0)delay(1);
+  }
+  totalFrames=count;return count!=0;
+}
+bool openVideo(const String &path,IndexProgress progress) {
+  closeVideo();videoError="";
+  if(!sdReady){fail("SD card unavailable");return false;}
+  String stem=path.substring(0,path.lastIndexOf('.'));
+  File rate=SD.open(stem+".fps");videoFps=15;
+  if(rate){char buf[8]={};size_t n=rate.readBytes(buf,sizeof(buf)-1);rate.close();buf[n]=0;if(atoi(buf)==24)videoFps=24;}
+  interval=1000000UL/videoFps;
+  file=SD.open(path);
+  if(!file||file.isDirectory()||!file.size()||file.size()>UINT32_MAX){fail("Cannot open video");return false;}
+  frame=static_cast<uint8_t*>(malloc(FRAME_MAX));if(!frame){fail("Not enough memory");return false;}
+  if(!openIndex(stem+".idx")){
+    Serial.println("Video: building legacy seek index");
+    if(!buildLegacy(progress))Serial.println("Video: legacy seeking unavailable");
+    if(!jump(0)){fail("Cannot rewind video");return false;}
+  }
+  Serial.printf("Video: %u frames at %u fps\n",totalFrames,videoFps);
+  tft.fillScreen(TFT_BLACK);nextFrame=micros();playback=Playback::Playing;return true;
+}
+bool redrawVideo() {
+  if(!frame||!lastLen)return false;
+  if(overlay) {
+    int top=tft.height()*34/240, bottom=tft.height()*160/240;
+    tft.setClipRect(0,top,tft.width(),bottom-top);
+  }
+  bool ok=CYD_40
+    ? tft.drawJpg(frame,lastLen,26,0,427,320,0,0,4.0f/3.0f,4.0f/3.0f)
+    : tft.drawJpg(frame,lastLen,0,0,320,240);
+  tft.clearClipRect();return ok;
+}
+void setVideoOverlay(bool visible) {
+  if(overlay==visible)return;
+  overlay=visible;
+  if(!visible){tft.clearClipRect();tft.fillScreen(TFT_BLACK);redrawVideo();}
 }
 void setPaused(bool paused) {
-  if (paused && playback == Playback::Playing) playback = Playback::Paused;
-  if (!paused && playback == Playback::Paused) { nextFrame = micros(); playback = Playback::Playing; }
+  if(paused&&playback==Playback::Playing)playback=Playback::Paused;
+  if(!paused&&playback==Playback::Paused){nextFrame=micros();playback=Playback::Playing;}
 }
-void tickVideo() {
-  if (playback != Playback::Playing || int32_t(micros()-nextFrame) < 0) return;
-  int first = getByte();
-  if (first < 0) { stop(frameCount ? Playback::Ended : Playback::Error, frameCount ? "End of video" : "No JPEG frames"); return; }
-  int second = getByte();
-  if (first != 0xff || second != 0xd8) { stop(Playback::Error, "Invalid MJPEG frame"); return; }
-  frame[0] = 0xff; frame[1] = 0xd8;
-  size_t len = 2; bool finished = false, entropy = false;
-  auto take = [&]() -> int {
-    if (len >= FRAME_MAX) return -1; int c = getByte(); if (c >= 0) frame[len++] = c; return c;
-  };
-  while (len < FRAME_MAX) {
-    int c = take(); if (c < 0) break;
-    if (entropy) { if (c != 0xff) continue; }
-    else if (c != 0xff) break;
-    do { c = take(); } while (c == 0xff);
-    if (c < 0) break;
-    if (entropy && (c == 0 || (c >= 0xd0 && c <= 0xd7))) continue;
-    if (entropy && c == 0xd9) { finished = true; break; }
-    if (c == 0 || c == 0xd8 || c == 0xd9 || (c >= 0xd0 && c <= 0xd7)) break;
-    int hi = take(), lo = take(); if (hi < 0 || lo < 0) break;
-    int segment = (hi << 8) | lo; if (segment < 2 || len + segment - 2 > FRAME_MAX) break;
-    bool complete = true;
-    for (int i=2; i<segment; ++i) { if (take() < 0) { complete = false; break; } }
-    if (!complete) break;
-    entropy = c == 0xda;
+bool canSeekVideo(){return totalFrames && (seekIndex || legacyCount);}
+bool seekVideo(uint32_t target,bool resume) {
+  if(!file||!frame||!canSeekVideo())return false;
+  target=min(target,totalFrames-1);
+  uint32_t at=0,start=target;
+  if(seekIndex) {
+    uint32_t next=0;
+    if(!indexOffset(target,at) || (target+1<totalFrames && (!indexOffset(target+1,next)||next<=at||next-at>FRAME_MAX))) {fail("Invalid seek index");return false;}
+  } else {
+    if(!legacyCount)return false;
+    uint32_t slot=target/legacyStride;if(slot>=legacyCount)return false;
+    at=legacyOffsets[slot];start=slot*legacyStride;
   }
-  if (!finished) { stop(Playback::Error, len == FRAME_MAX ? "Frame exceeds 64 KiB" : "Truncated video frame"); return; }
-  // Preserve the aspect ratio of the existing 320x240 media on the wider panel.
-  bool rendered = CYD_40
-    ? tft.drawJpg(frame, len, 26, 0, 427, 320, 0, 0, 4.0f/3.0f, 4.0f/3.0f)
-    : tft.drawJpg(frame, len, 0, 0, 320, 240);
-  if (!rendered) { stop(Playback::Error, "JPEG decode failed"); return; }
-  ++frameCount;
-  nextFrame += interval;
-  if (int32_t(micros()-nextFrame) > int32_t(interval)) nextFrame = micros();
+  if(!jump(at)){fail("Seek failed");return false;}
+  for(uint32_t i=start;i<target;++i){if(readFrame()<=0){fail("Seek frame invalid");return false;}if(i%16==0)delay(1);}
+  int len=readFrame();
+  if(len<=0){fail("Seek frame invalid");return false;}
+  lastLen=len;frameCount=target+1;
+  if(!redrawVideo()){fail("JPEG decode failed");return false;}
+  nextFrame=micros()+interval;playback=resume?Playback::Playing:Playback::Paused;
+  return true;
+}
+bool tickVideo() {
+  if(playback!=Playback::Playing||int32_t(micros()-nextFrame)<0)return false;
+  int len=readFrame();
+  if(len==0){if(frameCount){if(!totalFrames)totalFrames=frameCount;playback=Playback::Ended;videoError="End of video";}else fail("No JPEG frames");return true;}
+  if(len<0){fail("Invalid or oversized JPEG frame");return true;}
+  lastLen=len;
+  if(!redrawVideo()){fail("JPEG decode failed");return true;}
+  ++frameCount;nextFrame+=interval;
+  if(int32_t(micros()-nextFrame)>int32_t(interval))nextFrame=micros();
+  return true;
 }

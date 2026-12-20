@@ -11,6 +11,8 @@ public:
   void fillRect(int x,int y,int w,int h,uint16_t c) { tft.fillRect(sx(x),sy(y),sx(x+w)-sx(x),sy(y+h)-sy(y),c); }
   void fillRoundRect(int x,int y,int w,int h,int r,uint16_t c) { tft.fillRoundRect(sx(x),sy(y),sx(x+w)-sx(x),sy(y+h)-sy(y),sy(r),c); }
   void drawCircle(int x,int y,int r,uint16_t c) { tft.drawCircle(sx(x),sy(y),sy(r),c); }
+  void fillCircle(int x,int y,int r,uint16_t c) { tft.fillCircle(sx(x),sy(y),sy(r),c); }
+  void fillTriangle(int x1,int y1,int x2,int y2,int x3,int y3,uint16_t c) { tft.fillTriangle(sx(x1),sy(y1),sx(x2),sy(y2),sx(x3),sy(y3),c); }
   void drawFastHLine(int x,int y,int w,uint16_t c) { tft.drawFastHLine(sx(x),sy(y),sx(x+w)-sx(x),c); }
   void drawFastVLine(int x,int y,int h,uint16_t c) { tft.drawFastVLine(sx(x),sy(y),sy(y+h)-sy(y),c); }
   void setTextDatum(lgfx::textdatum_t datum) { tft.setTextDatum(datum); }

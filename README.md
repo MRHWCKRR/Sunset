@@ -1,12 +1,12 @@
-# CYD Media OS 0.1.2 — 4-inch edition
+# Sunset — CYD Media OS 0.1.6
 
 An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320×480 panel (480×320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
 
-**Build status:** Firmware v0.1.4 was uploaded successfully and the owner confirmed the display and OS were working on their 4-inch board. The shared XPT2046 driver now reuses LCD SPI without initializing it a second time. Boot shows blue, then green, then calibration or home. SD mounting is deferred until Files or Videos opens or Retry SD is used. The owner reported FAT32 mounting failed in v0.1.4. v0.1.5 explicitly initializes VSPI with software CS, prints a CMD0 card response, and tries 8, 4 and 1 MHz without formatting the card. SD and video playback still need physical testing. The seven converter tests passed including synthetic video conversion. The sample is a 45-frame, 15 fps video.
+**Build status:** The owner confirmed v0.1.4 display/touch and v0.1.5 SD mounting work on their 4-inch board. v0.1.6 adds a non-pausing player overlay, scrubbing, previous/next navigation, exact frame indexes, and a legacy seek scan. The nine Python converter tests pass, and Windows-generated 15/24 FPS indexes were independently verified. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and testing on the device.
 
 ## What is included
 
-Touch launcher, silent MJPEG player with pause/resume/replay, SD file browser, manually set clock, basic calculator, brightness adjustment and persistent touchscreen calibration. The clock does not have a battery-backed RTC; it starts from the last manually set time. Bluetooth audio, gallery, and network features are planned, not included in this release.
+Touch launcher, silent MJPEG player with overlay controls, timeline seeking, previous/next and pause/resume/replay, SD file browser, manually set clock, basic calculator, brightness adjustment and persistent touchscreen calibration. The clock does not have a battery-backed RTC; it starts from the last manually set time. Bluetooth audio, gallery, and network features are planned, not included in this release.
 
 ## Build and flash from Arduino IDE
 
@@ -23,7 +23,7 @@ Alternatively, install PlatformIO and run `pio run -e st7796_40` from this folde
 
 For a graphical Windows converter, see [Sunset Dashboard](https://github.com/MRHWCKRR/Sunset-dashboard).
 
-Format a microSD card as FAT32, then create `/videos`. Copy the included `sd-card` folder contents into the root for a sample (the card should contain `/videos/sample.mjpeg` and `/videos/sample.fps`, not `/sd-card/videos`). On first boot tap the three calibration targets with the stylus; press the physical BOOT button from the home screen to recalibrate.
+Format a microSD card as FAT32, then create `/videos`. Copy the included `sd-card` folder contents into the root for a sample (the card should contain `/videos/sample.mjpeg`, `/videos/sample.fps` and `/videos/sample.idx`, not `/sd-card/videos`). On first boot tap the three calibration targets with the stylus; press the physical BOOT button from the home screen to recalibrate.
 
 On your computer install Python 3.9+ and FFmpeg. Run this from the project folder:
 
@@ -31,9 +31,13 @@ On your computer install Python 3.9+ and FFmpeg. Run this from the project folde
 python tools/convert.py "C:\Videos\movie.mp4" "C:\Videos\movie.mjpeg"
 ```
 
-The converter scales and letterboxes videos to 320×240 to keep decoding costs low, encodes silent MJPEG, and writes a `.fps` sidecar. The firmware scales the image to fit the larger 480×320 screen, preserving aspect ratio. Copy **both** files to the card's `videos` folder. An absent `.fps` file defaults to 15 FPS. Use `--fps 24` to experiment with a higher rate; if the board can't keep up, convert at 15. Use `--quality 12` to reduce frame size (higher number means lower quality). Direct MP4 files are not supported. You can select subfolders or files from the Videos or Files app.
+The converter scales and letterboxes videos to 320×240 to keep decoding costs low, encodes silent MJPEG, and writes `.fps` and `.idx` sidecars. The firmware scales the image to fit the larger 480×320 screen, preserving aspect ratio. Copy **all three** files to the card's `videos` folder. An absent `.fps` file defaults to 15 FPS. Use `--fps 24` to experiment with a higher rate; if the board can't keep up, convert at 15. Use `--quality 12` to reduce frame size (higher number means lower quality). Direct MP4 files are not supported. You can select subfolders or files from the Videos or Files app.
 
-While watching, tap anywhere to pause and expose controls. Tap Resume or Back. The physical BOOT button always returns home. Record any display, touch, SD or playback issues before attaching additional hardware.
+While watching, tap the video to show the controls without pausing it. Tap the video again to hide the controls; they also disappear after 4.5 seconds of inactivity while playing. Use the back arrow at the top, play/pause and previous/next at the bottom. Previous/next wraps through videos in the current folder. Drag the position dot or tap the timeline; the preview displays the selected time (hours for hour-long videos). Playback temporarily pauses during a drag and resumes on release only if it was playing.
+
+The .idx file enables immediate frame-accurate seeking and duration. Old two-file media can still play: when opening, the device scans JPEG boundaries to build a sparse seek table in up to 8 KiB of RAM. This can take a while for long videos; hold BOOT during the scan to skip it and play without scrubbing. No index is written to the card. For instant opening of long videos, use the updated Desktop converter. The physical BOOT button otherwise returns home.
+
+Index format: little-endian CYI1 (4 ASCII bytes), source file length (uint32), FPS (uint32), frame count (uint32), then one uint32 byte offset per frame. Keep the .idx with its matching video and FPS sidecar. The player checks the header, file size, first/last offsets and target offset before seeking.
 
 ## Hardware validation
 
@@ -42,7 +46,7 @@ Check the following on your board:
 - Splash/calibration screen is visible and text colors are correct.
 - After calibration, tap each home tile and confirm Back works; check edge touches.
 - Mount a FAT32 card; verify missing and empty card messages, Retry, and folder navigation.
-- Play sample video, pause/resume, replay and leave playback. Try a longer video at 15 fps before testing 24 fps.
+- Play the sample, tap to show/hide the controls, pause/resume, drag the timeline forwards and backwards, seek while paused, replay at end, and use previous/next between multiple videos. Try a longer indexed video at 15 fps before testing 24 fps.
 - Adjust brightness and reboot to verify the settings persist.
 
 During initial testing the 4-inch backlight always starts at full brightness, matching the known-good diagnostic. Changes made in Settings use Arduino PWM; persistent brightness at boot is deferred. The serial monitor at 115200 prints checkpoints for GPIO, settings, LCD, touch initialization, first UI draw and SD mount. On boot, expect blue for 1.2 seconds, green for 1.2 seconds, then calibration or home. If the screen goes black, report which colors appeared and the serial output.
