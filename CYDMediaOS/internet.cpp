@@ -11,7 +11,25 @@ WifiView view{};
 bool radio=false,paused=false,rememberPending=false,joinPending=false,hasSession=false,startedSntp=false;
 char sessionSsid[33]{},sessionPass[65]{};
 uint32_t actionAt=0,lastPoll=0,syncAt=0;
-std::atomic<uint32_t> syncedEvent{0};
+std::atomic<uint32_t> syncedEvent{0},staReason{0},staAssociated{0};
+bool eventRegistered=false;
+int lastStatus=-1;
+uint32_t lastReportedReason=0;
+void onWifiEvent(WiFiEvent_t event,WiFiEventInfo_t info){
+  if(event==ARDUINO_EVENT_WIFI_STA_CONNECTED){staAssociated.store(1);staReason.store(0);}
+  else if(event==ARDUINO_EVENT_WIFI_STA_DISCONNECTED){staAssociated.store(0);staReason.store(info.wifi_sta_disconnected.reason);}
+}
+const char *connectionFailure(uint32_t reason,bool associated,int status){
+  if(associated)return "Connected to AP; no IP address";
+  if(reason==15||reason==202||reason==204)return "Auth / password failed";
+  if(reason==201)return "Network not found; rescan";
+  if(reason==203)return "Router rejected association";
+  if(reason==210||reason==211)return "Wi-Fi security incompatible";
+  if(reason==200||reason==212)return "Signal too weak or lost";
+  if(status==WL_CONNECT_FAILED)return "Wi-Fi authentication failed";
+  if(status==WL_NO_SSID_AVAIL)return "Network not found; rescan";
+  return "Connection timed out";
+}
 void changed(){++view.revision;}
 void message(const char *s){snprintf(view.message,sizeof(view.message),"%s",s);changed();}
 void state(WifiState s,const char *text){view.state=s;message(text);}
@@ -29,15 +47,24 @@ void stopRadio(){
 bool startRadio(){
   if(radio)return true;
   if(paused||!view.enabled)return false;
-  WiFi.persistent(false);WiFi.setAutoReconnect(false);
+  if(!eventRegistered){WiFi.onEvent(onWifiEvent);eventRegistered=true;}
+  WiFi.persistent(false);
   if(!WiFi.mode(WIFI_STA)){WiFi.mode(WIFI_OFF);state(WifiState::Failed,"Wi-Fi start failed");return false;}
-  radio=true;WiFi.disconnect(false,false);return true;
+  radio=true;WiFi.setAutoReconnect(false);return true;
 }
 void connectSession(){
   if(!hasSession||!startRadio())return;
   WiFi.scanDelete();view.count=0;view.ip[0]=0;
   copyText(view.ssid,sizeof(view.ssid),sessionSsid);
-  WiFi.begin(sessionSsid,sessionPass[0]?sessionPass:nullptr);
+  // Choose the strongest matching AP across channels. Open networks require
+  // an explicit lower security threshold; protected networks retain WPA2+.
+  WiFi.setMinSecurity(sessionPass[0]?WIFI_AUTH_WPA2_PSK:WIFI_AUTH_OPEN);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  staReason.store(0);staAssociated.store(0);lastStatus=-1;lastReportedReason=0;
+  view.disconnectReason=0;view.staStatus=0;view.associated=false;
+  int beginStatus=int(WiFi.begin(sessionSsid,sessionPass[0]?sessionPass:nullptr));
+  Serial.printf("WiFi: begin status=%d, heap=%u\n",beginStatus,ESP.getFreeHeap());
   actionAt=millis();state(WifiState::Connecting,"Connecting...");
 }
 void resumeRadio(){
@@ -91,7 +118,7 @@ void wifiSetPaused(bool pause){
 void wifiScan(){
   if(!view.enabled||paused||view.state==WifiState::Scanning||view.state==WifiState::Connecting||view.state==WifiState::Connected)return;
   if(!startRadio())return;
-  WiFi.scanDelete();view.count=0;
+  WiFi.scanDelete();view.count=0;view.disconnectReason=0;view.staStatus=0;view.associated=false;
   int n=WiFi.scanNetworks(true,false,false,200);
   if(n==WIFI_SCAN_RUNNING){actionAt=millis();state(WifiState::Scanning,"Scanning...");}
   else finishScan(n);
@@ -139,7 +166,14 @@ void wifiTick(){
     if(n!=WIFI_SCAN_RUNNING)finishScan(n);
     else if(now-actionAt>18000){stopRadio();state(WifiState::Failed,"Scan timed out");}
   }else if(view.state==WifiState::Connecting){
-    if(WiFi.status()==WL_CONNECTED){
+    int currentStatus=int(WiFi.status());uint32_t reason=staReason.load();bool associated=staAssociated.load()!=0;
+    if(currentStatus!=lastStatus||reason!=lastReportedReason||associated!=view.associated){
+      Serial.printf("WiFi: status=%d reason=%u associated=%u heap=%u\n",currentStatus,reason,associated,ESP.getFreeHeap());
+      lastStatus=currentStatus;lastReportedReason=reason;
+      view.disconnectReason=uint16_t(reason);view.staStatus=uint8_t(currentStatus);view.associated=associated;
+      changed();
+    }
+    if(currentStatus==WL_CONNECTED){
       copyText(view.ip,sizeof(view.ip),WiFi.localIP().toString().c_str());state(WifiState::Connected,"Connected");
       if(joinPending&&rememberPending){
         prefs.putString("wifiSSID",sessionSsid);prefs.putString("wifiPass",sessionPass);view.remembered=true;changed();
@@ -147,9 +181,12 @@ void wifiTick(){
       else if(joinPending){prefs.remove("wifiSSID");prefs.remove("wifiPass");view.remembered=false;changed();}
       joinPending=false;rememberPending=false;
       if(view.autoTime)wifiSyncTime();
-    }else if(now-actionAt>20000){
+    }else if(now-actionAt>35000||
+             (now-actionAt>4000&&(reason==15||reason==202||reason==204||reason==210||reason==211))){
+      Serial.printf("WiFi: join failed, status=%d reason=%u associated=%u\n",currentStatus,reason,associated);
+      const char *failure=connectionFailure(reason,associated,currentStatus);
       WiFi.disconnect(false,false);hasSession=false;rememberPending=false;joinPending=false;
-      memset(sessionPass,0,sizeof(sessionPass));state(WifiState::Failed,"Connection failed; scan again");
+      memset(sessionPass,0,sizeof(sessionPass));state(WifiState::Failed,failure);
     }
   }else if(view.state==WifiState::Connected&&WiFi.status()!=WL_CONNECTED){
     stopSync();view.ip[0]=0;

@@ -249,7 +249,7 @@ static void drawSettings(){
 static uint8_t wifiPage=0;
 static uint32_t wifiPageRevision=0;
 static char joinSsid[33]{},joinPass[65]{};
-static bool joinSecure=false,joinRemember=false,keyboardUpper=false,keyboardSymbols=false;
+static bool joinSecure=false,joinRemember=false,keyboardUpper=false,keyboardSymbols=false,joinReveal=false;
 static const char *keyboardRows[3][4]={
   {"1234567890","qwertyuiop","asdfghjkl","zxcvbnm"},
   {"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"},
@@ -266,6 +266,14 @@ static void drawWifiNetworks(){
     center(w.state==WifiState::Off?"Enable Wi-Fi in Settings":"Wi-Fi paused for media / Bluetooth",160,117,MUTED);
   }else{
     button(236,49,70,25,w.state==WifiState::Scanning?"Scanning":"Scan",w.state==WifiState::Scanning||w.state==WifiState::Connecting?LINE:CARD);
+    if(w.state==WifiState::Failed){
+      center(shortName(String(w.message),44),160,110,WHITE);
+      center(String("Status ")+String(w.staStatus)+" / reason "+String(w.disconnectReason),160,135,MUTED);
+      center("Scan to retry",160,161,MUTED);
+    }else if(w.state==WifiState::Connecting){
+      center(w.associated?"Waiting for IP address...":"Joining network...",160,110,WHITE);
+      center(String("Status ")+String(w.staStatus)+" / reason "+String(w.disconnectReason),160,135,MUTED);
+    }
     for(uint8_t row=0;row<4;++row){
       WifiNetwork net;if(!wifiNetwork(wifiPage*4+row,net))break;
       int y=79+row*29;ui.fillRoundRect(10,y,300,26,5,CARD);
@@ -281,9 +289,12 @@ static int keyboardMode(){return keyboardSymbols?2:keyboardUpper?1:0;}
 static void drawWifiPassword(){
   header("Join Wi-Fi");
   button(224,9,87,26,joinRemember?"Save: ON":"Save: OFF",joinRemember?LINE:CARD);
-  label(notice.length()?shortName(notice,42):shortName(String(joinSsid),32),12,49,notice.length()?ACCENT:MUTED);
+  label(notice.length()?shortName(notice,40):shortName(String(joinSsid),32),12,49,notice.length()?ACCENT:MUTED);
   String masked;for(size_t i=0;i<strlen(joinPass)&&i<30;++i)masked+='*';
-  ui.fillRoundRect(10,62,300,22,4,CARD);label(masked.length()?masked:joinSecure?"Enter password":"Open network",16,69);label(String(strlen(joinPass))+"/64",267,69,MUTED);
+  String shown=joinReveal?String(joinPass):masked;
+  if(shown.length()>32)shown=shown.substring(shown.length()-32);
+  ui.fillRoundRect(10,62,238,22,4,CARD);label(shown.length()?shown:joinSecure?"Enter password":"Open network",16,69);
+  button(250,62,60,22,joinReveal?"Hide":"Show");label(String(strlen(joinPass))+"/64",273,49,MUTED);
 
   const auto &rows=keyboardRows[keyboardMode()];
   for(int r=0;r<4;++r)for(int c=0;rows[r][c];++c){char key[2]={rows[r][c],0};button(6+c*31,88+r*28,29,26,key);}
@@ -397,7 +408,7 @@ static void changeScreen(Screen next) {
   if(screen==Screen::Audio&&next!=Screen::Audio)bluetoothCloseAudio();
   if(screen==Screen::Link&&next!=Screen::Link)linkCancelTest();
   if(screen==Screen::WifiExplorer&&next!=Screen::WifiExplorer)linkScanCancel();
-  if(screen==Screen::WifiPassword&&next!=Screen::WifiPassword)memset(joinPass,0,sizeof(joinPass));
+  if(screen==Screen::WifiPassword&&next!=Screen::WifiPassword){memset(joinPass,0,sizeof(joinPass));joinReveal=false;}
   screen=next;notice="";
   switch(screen) {
     case Screen::Home:drawHome();break;
@@ -519,7 +530,7 @@ static void onTap(int x,int y) {
     if(y>=79&&y<195&&w.state!=WifiState::Scanning&&w.state!=WifiState::Connecting){
       WifiNetwork net;if(wifiNetwork(wifiPage*4+(y-79)/29,net)){
         memcpy(joinSsid,net.ssid,sizeof(joinSsid));memset(joinPass,0,sizeof(joinPass));
-        joinSecure=net.secure;joinRemember=false;keyboardUpper=false;keyboardSymbols=false;
+        joinSecure=net.secure;joinRemember=false;keyboardUpper=false;keyboardSymbols=false;joinReveal=false;
         changeScreen(Screen::WifiPassword);
       }return;
     }
@@ -531,6 +542,7 @@ static void onTap(int x,int y) {
   if(screen==Screen::WifiPassword){
     notice="";
     if(x>=224&&y>=9&&y<35)joinRemember=!joinRemember;
+    else if(x>=250&&y>=62&&y<84)joinReveal=!joinReveal;
     else if(y>=88&&y<200&&x>=6&&x<316){
       int r=(y-88)/28,c=(x-6)/31;const char *row=keyboardRows[keyboardMode()][r];size_t n=strlen(joinPass);
       if(c<int(strlen(row))&&n<64){joinPass[n]=row[c];joinPass[n+1]=0;}

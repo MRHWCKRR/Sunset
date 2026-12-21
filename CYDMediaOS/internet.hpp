@@ -6,6 +6,7 @@ struct WifiView {
   WifiState state;
   bool enabled,remembered,autoTime,timeValid,syncing,syncFailed;
   uint8_t count;
+  uint16_t disconnectReason; uint8_t staStatus; bool associated;
   int16_t utcMinutes;
   uint32_t revision;
   char ssid[33],ip[16],message[48];
