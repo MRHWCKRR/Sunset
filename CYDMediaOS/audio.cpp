@@ -2,7 +2,10 @@
 #include <esp32-hal-bt.h>
 #include <esp_bt.h>
 #include <esp_bt_main.h>
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5,3,0)
 #include <esp_bt_device.h>
+#endif
 #include <esp_gap_bt_api.h>
 #include <esp_a2dp_api.h>
 
@@ -117,7 +120,11 @@ static bool initBluetooth(){
   portENTER_CRITICAL(&mux);enabled=true;setStatus("Starting audio profile...");portEXIT_CRITICAL(&mux);
   uint8_t cap=ESP_BT_IO_CAP_NONE;
   esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE,&cap,sizeof(cap));
+  #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5,3,0)
+  esp_bt_gap_set_device_name("Sunset OS");
+  #else
   esp_bt_dev_set_device_name("Sunset OS");
+  #endif
   esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE,ESP_BT_NON_DISCOVERABLE);
   if(esp_bt_gap_register_callback(gapCallback)!=ESP_OK||
      esp_a2d_register_callback(a2dpCallback)!=ESP_OK||

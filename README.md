@@ -1,10 +1,12 @@
-# Sunset - CYD Media OS 0.2.1
+# Sunset - CYD Media OS 0.2.2
 
 An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320Ã—480 panel (480Ã—320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
 
 **Build status:** The owner confirmed v0.1.4 display/touch, v0.1.5 SD mounting, and v0.1.6 video/overlay playback work on their 4-inch board. v0.1.7 real-time playback is also confirmed working by the owner. v0.1.8 selectable playback sizes and 40 MHz video SPI were confirmed working. The owner measured 7.1 FPS Fit, 9.8 FPS Native, and 9.6 FPS Compact at 40 MHz with a 24 FPS source. v0.1.9 is hardware-confirmed: about 11.2 FPS Native with 18 ms SD read and 69 ms JPEG decode plus LCD transfer. v0.1.10 DMA and Native+ are hardware-confirmed: ~13.6 FPS Native+ with ~22 ms SD read plus ~50 ms decode/LCD. v0.1.11 overlaps SD reads with rendering, but the owner measured ~13 FPS with ~75â€“80 ms parallel reads. v0.1.12 reaches about 16.4 FPS on Native+ at 40 MHz, with ~10 ms read and ~50 ms decode/LCD. v0.1.13 adds an opt-in 80 MHz LCD clock; 40 MHz remains the default. v0.1.14 fixes timeline flicker confirmed by the owner; Parallel at 80 MHz reaches ~18.1â€“18.5 FPS, spending ~48 ms in CPU/other work and ~1 ms waiting for DMA. v0.1.15 adds experimental JPEGDEC RGB565 decoding with Turbo and Turbo+ modes. v0.1.15 was confirmed at 24.2 FPS using Turbo+, 40 MHz LCD and 20 MHz SD. v0.1.16 confirms aspect-preserving portrait playback at 270x480, around 11 FPS (80 MHz LCD, 20 MHz SD). v0.1.17 Boost reached 13.0-13.3 FPS at maximum screen size; the smaller source showed a renderer fallback and around 8.6 FPS. v0.2.0 simplifies the modes and introduces experimental Bluetooth audio. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and timing verification on the device.
 
 ## Release version
+
+0.2.2 uses the new Classic Bluetooth GAP naming API on ESP-IDF 5.3+ (including Arduino ESP32 4.0.0), and retains the legacy API for older cores.
 
 Increment SUNSET_VERSION in CYDMediaOS/version.hpp for each release; the home screen and serial boot message both display that value.
 
