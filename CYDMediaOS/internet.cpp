@@ -1,0 +1,158 @@
+#include "internet.hpp"
+#include <WiFi.h>
+#include <esp_sntp.h>
+#include <time.h>
+#include <atomic>
+
+namespace {
+constexpr uint8_t MAX_NETWORKS=16;
+WifiNetwork networks[MAX_NETWORKS]{};
+WifiView view{};
+bool radio=false,paused=false,rememberPending=false,joinPending=false,hasSession=false,startedSntp=false;
+char sessionSsid[33]{},sessionPass[65]{};
+uint32_t actionAt=0,lastPoll=0,syncAt=0;
+std::atomic<uint32_t> syncedEvent{0};
+void changed(){++view.revision;}
+void message(const char *s){snprintf(view.message,sizeof(view.message),"%s",s);changed();}
+void state(WifiState s,const char *text){view.state=s;message(text);}
+void copyText(char *out,size_t cap,const char *s){snprintf(out,cap,"%s",s?s:"");}
+void onTime(struct timeval *){syncedEvent.store(1);}
+void stopSync(){
+  if(startedSntp){esp_sntp_stop();startedSntp=false;}
+  view.syncing=false;
+}
+void stopRadio(){
+  stopSync();
+  if(radio){WiFi.scanDelete();WiFi.disconnect(false,false);WiFi.mode(WIFI_OFF);radio=false;}
+  view.ip[0]=0;view.count=0;
+}
+bool startRadio(){
+  if(radio)return true;
+  if(paused||!view.enabled)return false;
+  WiFi.persistent(false);WiFi.setAutoReconnect(false);
+  if(!WiFi.mode(WIFI_STA)){WiFi.mode(WIFI_OFF);state(WifiState::Failed,"Wi-Fi start failed");return false;}
+  radio=true;WiFi.disconnect(false,false);return true;
+}
+void connectSession(){
+  if(!hasSession||!startRadio())return;
+  WiFi.scanDelete();view.count=0;view.ip[0]=0;
+  copyText(view.ssid,sizeof(view.ssid),sessionSsid);
+  WiFi.begin(sessionSsid,sessionPass[0]?sessionPass:nullptr);
+  actionAt=millis();state(WifiState::Connecting,"Connecting...");
+}
+void resumeRadio(){
+  if(!view.enabled||paused)return;
+  if(hasSession)connectSession();
+  else state(WifiState::Idle,"Tap Scan to find Wi-Fi");
+}
+void finishScan(int n){
+  view.count=0;
+  if(n>=0){
+    for(int i=0;i<n&&view.count<MAX_NETWORKS&&i<256;++i){
+      String name=WiFi.SSID(i);if(!name.length())continue;
+      bool duplicate=false;for(uint8_t j=0;j<view.count;++j)if(name==networks[j].ssid){duplicate=true;break;}
+      if(duplicate)continue;
+      auto &net=networks[view.count++];
+      copyText(net.ssid,sizeof(net.ssid),name.c_str());
+      net.rssi=int8_t(WiFi.RSSI(i));net.secure=WiFi.encryptionType(i)!=WIFI_AUTH_OPEN;
+    }
+    state(WifiState::Idle,view.count?"Select a network":"No networks found");
+  }else state(WifiState::Failed,"Scan failed; retry");
+  WiFi.scanDelete();
+}
+}
+void wifiInit(){
+  view.enabled=prefs.getBool("wifiEnabled",false);
+  view.remembered=prefs.isKey("wifiSSID");
+  view.autoTime=prefs.getBool("autoTime",true);
+  view.utcMinutes=constrain(prefs.getShort("utcMinutes",600),-720,840);
+  sntp_set_time_sync_notification_cb(onTime);
+  if(view.remembered){
+    String name=prefs.getString("wifiSSID",""),pass=prefs.getString("wifiPass","");
+    copyText(sessionSsid,sizeof(sessionSsid),name.c_str());copyText(sessionPass,sizeof(sessionPass),pass.c_str());
+    hasSession=sessionSsid[0]!=0;
+  }
+  if(view.enabled)resumeRadio();else state(WifiState::Off,"Wi-Fi off");
+}
+WifiView wifiView(){return view;}
+void wifiSetEnabled(bool enabled){
+  if(view.enabled==enabled)return;
+  view.enabled=enabled;prefs.putBool("wifiEnabled",enabled);
+  if(!enabled){stopRadio();state(WifiState::Off,"Wi-Fi off");}
+  else if(paused)state(WifiState::Paused,"Paused for media / Bluetooth");
+  else resumeRadio();
+}
+void wifiSetPaused(bool pause){
+  if(paused==pause)return;paused=pause;
+  if(!view.enabled)return;
+  if(paused){stopRadio();state(WifiState::Paused,"Paused for media / Bluetooth");}
+  else resumeRadio();
+}
+void wifiScan(){
+  if(!view.enabled||paused||view.state==WifiState::Scanning||view.state==WifiState::Connecting||view.state==WifiState::Connected)return;
+  if(!startRadio())return;
+  WiFi.scanDelete();view.count=0;
+  int n=WiFi.scanNetworks(true,false,false,200);
+  if(n==WIFI_SCAN_RUNNING){actionAt=millis();state(WifiState::Scanning,"Scanning...");}
+  else finishScan(n);
+}
+bool wifiNetwork(uint8_t index,WifiNetwork &out){if(index>=view.count)return false;out=networks[index];return true;}
+bool wifiJoin(const char *ssid,const char *password,bool remember){
+  if(!view.enabled||paused||!ssid||!ssid[0]||strlen(ssid)>32||!password||strlen(password)>64)return false;
+  if(!startRadio())return false;
+  copyText(sessionSsid,sizeof(sessionSsid),ssid);copyText(sessionPass,sizeof(sessionPass),password);
+  hasSession=true;rememberPending=remember;joinPending=true;connectSession();return true;
+}
+void wifiForget(){
+  stopRadio();prefs.remove("wifiSSID");prefs.remove("wifiPass");
+  view.remembered=false;rememberPending=false;joinPending=false;hasSession=false;memset(sessionSsid,0,sizeof(sessionSsid));memset(sessionPass,0,sizeof(sessionPass));view.ssid[0]=0;
+  state(!view.enabled?WifiState::Off:paused?WifiState::Paused:WifiState::Idle,"Network forgotten");
+}
+void wifiSetAutoTime(bool enabled){
+  view.autoTime=enabled;prefs.putBool("autoTime",enabled);
+  if(enabled)wifiSyncTime();else stopSync();changed();
+}
+void wifiUseManualTime(){wifiSetAutoTime(false);view.timeValid=false;syncedEvent.store(0);changed();}
+void wifiSetOffset(int minutes){view.utcMinutes=constrain(minutes,-720,840);prefs.putShort("utcMinutes",view.utcMinutes);changed();}
+void wifiSyncTime(){
+  if(view.state!=WifiState::Connected)return;
+  syncedEvent.store(0);view.syncFailed=false;view.syncing=true;syncAt=millis();
+  configTime(0,0,"pool.ntp.org","time.google.com");startedSntp=true;changed();
+}
+bool wifiLocalTime(int &minutes){
+  if(!view.timeValid)return false;
+  time_t now=time(nullptr);if(now<1700000000)return false;
+  int64_t secs=int64_t(now)+int64_t(view.utcMinutes)*60;
+  minutes=int((secs%86400)/60);return true;
+}
+void wifiTick(){
+  const uint32_t now=millis();
+  if(syncedEvent.exchange(0)){
+    view.timeValid=true;view.syncing=false;view.syncFailed=false;changed();
+    Serial.println("Sunset: internet time synchronized");
+    if(!view.autoTime)stopSync();
+  }
+  if(view.syncing&&now-syncAt>20000){view.syncing=false;view.syncFailed=true;changed();if(!view.autoTime)stopSync();}
+  if(!radio||now-lastPoll<150)return;lastPoll=now;
+  if(view.state==WifiState::Scanning){
+    int n=WiFi.scanComplete();
+    if(n!=WIFI_SCAN_RUNNING)finishScan(n);
+    else if(now-actionAt>18000){stopRadio();state(WifiState::Failed,"Scan timed out");}
+  }else if(view.state==WifiState::Connecting){
+    if(WiFi.status()==WL_CONNECTED){
+      copyText(view.ip,sizeof(view.ip),WiFi.localIP().toString().c_str());state(WifiState::Connected,"Connected");
+      if(joinPending&&rememberPending){
+        prefs.putString("wifiSSID",sessionSsid);prefs.putString("wifiPass",sessionPass);view.remembered=true;changed();
+      }
+      else if(joinPending){prefs.remove("wifiSSID");prefs.remove("wifiPass");view.remembered=false;changed();}
+      joinPending=false;rememberPending=false;
+      if(view.autoTime)wifiSyncTime();
+    }else if(now-actionAt>20000){
+      WiFi.disconnect(false,false);hasSession=false;rememberPending=false;joinPending=false;
+      memset(sessionPass,0,sizeof(sessionPass));state(WifiState::Failed,"Connection failed; scan again");
+    }
+  }else if(view.state==WifiState::Connected&&WiFi.status()!=WL_CONNECTED){
+    stopSync();view.ip[0]=0;
+    if(hasSession)connectSession();else state(WifiState::Idle,"Disconnected");
+  }
+}

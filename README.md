@@ -1,8 +1,22 @@
-# Sunset - CYD Media OS 0.2.6
+# Sunset - CYD Media OS 0.2.7
 
 An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320Ã—480 panel (480Ã—320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
 
 **Build status:** The owner confirmed v0.1.4 display/touch, v0.1.5 SD mounting, and v0.1.6 video/overlay playback work on their 4-inch board. v0.1.7 real-time playback is also confirmed working by the owner. v0.1.8 selectable playback sizes and 40 MHz video SPI were confirmed working. The owner measured 7.1 FPS Fit, 9.8 FPS Native, and 9.6 FPS Compact at 40 MHz with a 24 FPS source. v0.1.9 is hardware-confirmed: about 11.2 FPS Native with 18 ms SD read and 69 ms JPEG decode plus LCD transfer. v0.1.10 DMA and Native+ are hardware-confirmed: ~13.6 FPS Native+ with ~22 ms SD read plus ~50 ms decode/LCD. v0.1.11 overlaps SD reads with rendering, but the owner measured ~13 FPS with ~75â€“80 ms parallel reads. v0.1.12 reaches about 16.4 FPS on Native+ at 40 MHz, with ~10 ms read and ~50 ms decode/LCD. v0.1.13 adds an opt-in 80 MHz LCD clock; 40 MHz remains the default. v0.1.14 fixes timeline flicker confirmed by the owner; Parallel at 80 MHz reaches ~18.1â€“18.5 FPS, spending ~48 ms in CPU/other work and ~1 ms waiting for DMA. v0.1.15 adds experimental JPEGDEC RGB565 decoding with Turbo and Turbo+ modes. v0.1.15 was confirmed at 24.2 FPS using Turbo+, 40 MHz LCD and 20 MHz SD. v0.1.16 confirms aspect-preserving portrait playback at 270x480, around 11 FPS (80 MHz LCD, 20 MHz SD). v0.1.17 Boost reached 13.0-13.3 FPS at maximum screen size; the smaller source showed a renderer fallback and around 8.6 FPS. v0.2.0 simplifies the modes and introduces experimental Bluetooth audio. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and timing verification on the device.
+
+## Settings, Extensions folder and internet time (0.2.7)
+
+The owner confirmed the 0.2.6 extension Wi-Fi explorer works. It is limited to 2.4 GHz by the classic ESP32 radio.
+
+The home Extensions tile opens an app folder; Wi-Fi Explorer remains a DevKit app. The new Settings sidebar groups Display, Wi-Fi, Bluetooth, Storage, Date & time, and Extensions. Bluetooth pairing and link diagnostics have their own detail views. Local Wi-Fi runs directly on the CYD; no DevKit is needed, and the DevKit firmware from 0.2.6 is compatible.
+
+To connect: Settings > Wi-Fi > Wi-Fi ON > Choose network > Scan, select a network, enter its password using the on-screen keyboard (ABC / symbols / Space / Del), and tap Join. The optional Save button defaults off. When enabled, the SSID and password are saved to local ESP32 preferences after successful connection; these are not encrypted unless the device is configured for flash encryption. Forget saved network removes the saved credentials and disconnects. Wi-Fi is OFF by default; the enabled preference is saved. Supported networks are visible 2.4 GHz personal/open networks; enterprise Wi-Fi and captive portal login are not supported.
+
+Date & time uses SNTP servers pool.ntp.org and time.google.com. Auto sync defaults on; it operates only while connected. Sync now is available for manual requests. Default offset UTC+10:00 (Brisbane), adjustable in 30-minute steps; no automatic daylight-saving rules. Once synchronized, the clock continues while Wi-Fi is off until reboot. Manual clock adjustments switch to manual mode. No internet is required for local manual time.
+
+To preserve heap and playback performance, the CYD temporarily turns its Wi-Fi radio off during video playback and while the Bluetooth profile is active. It resumes the selected network after video playback; Bluetooth currently requires the existing Turn off (restart) button to free its resources. Wi-Fi and Bluetooth simultaneous operation is deliberately not enabled yet. The optional DevKit can still perform its separate Wi-Fi scan. 
+
+Test: flash CYD only (Huge APP), verify offline videos and touch, enable Wi-Fi without the DevKit, join a 2.4 GHz network, check IP and synced time, test password cancellation and forgetting, play a video and verify reconnection when returning home, then test Bluetooth and the Extensions folder. Actual compile/heap/flash size and Wi-Fi behavior on the target remain unverified.
 
 ## Extensions (0.2.6)
 
