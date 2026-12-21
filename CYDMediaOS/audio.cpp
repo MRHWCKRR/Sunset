@@ -1,5 +1,15 @@
 #include "audio.hpp"
 #include <esp32-hal-bt.h>
+#include <esp_err.h>
+#include <esp_system.h>
+#include <esp_heap_caps.h>
+// Arduino 4.x can reclaim unused Bluetooth memory before setup().
+#if __has_include(<esp32-hal-alloc-bt-classic-mem.h>)
+#include <esp32-hal-alloc-bt-classic-mem.h>
+#define SUNSET_BT_CLASSIC_RESERVE 1
+#else
+#define SUNSET_BT_CLASSIC_RESERVE 0
+#endif
 #include <esp_bt.h>
 #include <esp_bt_main.h>
 #include <esp_idf_version.h>
@@ -110,13 +120,32 @@ static int32_t pcmCallback(uint8_t *data,int32_t len){
   portEXIT_CRITICAL(&mux);
   return len;
 }
+static bool btStep(const char *step,esp_err_t err){
+  Serial.printf("Bluetooth: %s = %s (0x%X), heap %u, largest %u\n",step,esp_err_to_name(err),
+    (unsigned)err,ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+  if(err==ESP_OK)return true;
+  char msg[64];snprintf(msg,sizeof(msg),"BT %s: %s",step,esp_err_to_name(err));
+  portENTER_CRITICAL(&mux);setStatus(msg);portEXIT_CRITICAL(&mux);
+  return false;
+}
 static bool initBluetooth(){
   if(enabled)return true;
   if(initAttempted)return false;
   initAttempted=true;
-  if(!btStart()||esp_bluedroid_init()!=ESP_OK||esp_bluedroid_enable()!=ESP_OK){
-    portENTER_CRITICAL(&mux);setStatus("Bluetooth init failed; reboot");portEXIT_CRITICAL(&mux);return false;
-  }
+  Serial.printf("Bluetooth: ESP-IDF %s, heap %u, controller %d, host %d\n",
+    esp_get_idf_version(),ESP.getFreeHeap(),(int)esp_bt_controller_get_status(),(int)esp_bluedroid_get_status());
+#if SUNSET_BT_CLASSIC_RESERVE
+  Serial.println("Bluetooth: Classic memory reservation enabled");
+  bool controllerStarted=btStartMode(BT_MODE_CLASSIC_BT);
+#else
+  Serial.println("Bluetooth: legacy Arduino controller startup");
+  bool controllerStarted=btStart();
+#endif
+  if(!btStep("controller",controllerStarted?ESP_OK:ESP_FAIL))return false;
+  if(esp_bluedroid_get_status()==ESP_BLUEDROID_STATUS_UNINITIALIZED &&
+     !btStep("host init",esp_bluedroid_init()))return false;
+  if(esp_bluedroid_get_status()!=ESP_BLUEDROID_STATUS_ENABLED &&
+     !btStep("host enable",esp_bluedroid_enable()))return false;
   portENTER_CRITICAL(&mux);enabled=true;setStatus("Starting audio profile...");portEXIT_CRITICAL(&mux);
   uint8_t cap=ESP_BT_IO_CAP_NONE;
   esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE,&cap,sizeof(cap));
@@ -126,11 +155,11 @@ static bool initBluetooth(){
   esp_bt_dev_set_device_name("Sunset OS");
   #endif
   esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE,ESP_BT_NON_DISCOVERABLE);
-  if(esp_bt_gap_register_callback(gapCallback)!=ESP_OK||
-     esp_a2d_register_callback(a2dpCallback)!=ESP_OK||
-     esp_a2d_source_init()!=ESP_OK||
-     esp_a2d_source_register_data_callback(pcmCallback)!=ESP_OK){
-    portENTER_CRITICAL(&mux);setStatus("A2DP init failed; reboot");portEXIT_CRITICAL(&mux);return false;
+  if(!btStep("GAP callback",esp_bt_gap_register_callback(gapCallback))||
+     !btStep("A2DP callback",esp_a2d_register_callback(a2dpCallback))||
+     !btStep("source init",esp_a2d_source_init())||
+     !btStep("PCM callback",esp_a2d_source_register_data_callback(pcmCallback))){
+    portENTER_CRITICAL(&mux);enabled=false;portEXIT_CRITICAL(&mux);return false;
   }
   Serial.printf("Bluetooth: init requested, heap %u\n",ESP.getFreeHeap());
   return true;
