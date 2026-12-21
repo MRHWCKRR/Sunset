@@ -1,3 +1,17 @@
+## Sunset 0.4.3 - Sequential forward skip experiment
+
+Hardware confirmed standalone compact playback: Fast/Max Screen 13.1 FPS,
+Normal 11.2 FPS, portrait. Best-mode indexed playback now reads forward
+through gaps up to 24 KiB at SD clocks of 8 MHz or faster instead of
+always invoking a FAT seek. If both the gap and target JPEG fit in the
+existing frame buffer, they are read together; otherwise the same buffer
+is used as discard scratch. Backward/long seeks and short-read recovery
+use the original seek path. The frame index, JPEG checks, playback clock
+and audio protocol remain unchanged. SDIO logs report forward discard
+bytes and sample count; PERF seek and IO timing distinguish overhead.
+This is experimental and requires hardware benchmarking. The v0.4.0
+helper and existing converted files remain compatible.
+
 ## Sunset 0.4.2 - Standalone video memory optimization
 
 The 0.4.1 hardware benchmark confirmed JPEGDEC and parallel prefetch worked

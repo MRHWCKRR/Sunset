@@ -67,10 +67,10 @@ static constexpr uint8_t defaultVideoSpeed=3, experimentalVideoSpeed=3;
 static uint8_t videoMode=CYD_JPEGDEC?8:5, videoSpeed=defaultVideoSpeed;
 static uint16_t measuredFps=0;
 static uint32_t sampleStart=0, sampleFrames=0;
-struct ReadTiming { uint32_t index=0,seek=0,io=0,bytes=0; };
-static uint64_t readUs=0, waitUs=0, drawUs=0, jpegBytes=0,indexUs=0,seekUs=0,ioUs=0,sdBytes=0;
+struct ReadTiming { uint32_t index=0,seek=0,io=0,bytes=0,forwardBytes=0; };
+static uint64_t readUs=0, waitUs=0, drawUs=0, jpegBytes=0,indexUs=0,seekUs=0,ioUs=0,sdBytes=0,forwardBytes=0;
 static uint64_t stripWaitUs=0,stripSubmitUs=0,stripCpuUs=0;
-static uint32_t stripSamples=0,fastSamples=0;
+static uint32_t stripSamples=0,fastSamples=0,forwardSamples=0;
 static StripTiming latestStripTiming;
 static uint32_t prefetchedSamples=0, estimatedDrawUs=50000;
 static bool stripFailed=false,turboFailed=false,boostFailed=false;
@@ -91,12 +91,12 @@ static VideoRect videoRect(){
   int h=min(int(tft.height()),max(1,int(sourceHeight*scale+0.5f)));
   return {(tft.width()-w)/2,(tft.height()-h)/2,w,h,scale};
 }
-static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=waitUs=drawUs=jpegBytes=indexUs=seekUs=ioUs=sdBytes=stripWaitUs=stripSubmitUs=stripCpuUs=0;prefetchedSamples=stripSamples=fastSamples=0;if(clear)measuredFps=0;}
+static void resetSample(bool clear){sampleStart=millis();sampleFrames=0;readUs=waitUs=drawUs=jpegBytes=indexUs=seekUs=ioUs=sdBytes=forwardBytes=stripWaitUs=stripSubmitUs=stripCpuUs=0;prefetchedSamples=stripSamples=fastSamples=forwardSamples=0;if(clear)measuredFps=0;}
 static void sampleFrame(uint32_t readTime,uint32_t waitTime,uint32_t drawTime,bool prefetched,const ReadTiming &timing){
   // Overlay clipping renders fewer pixels; report only unobscured playback.
   if(overlay)return;
   ++sampleFrames;readUs+=readTime;waitUs+=waitTime;drawUs+=drawTime;jpegBytes+=lastLen;if(prefetched)++prefetchedSamples;
-  indexUs+=timing.index;seekUs+=timing.seek;ioUs+=timing.io;sdBytes+=timing.bytes;
+  indexUs+=timing.index;seekUs+=timing.seek;ioUs+=timing.io;sdBytes+=timing.bytes;forwardBytes+=timing.forwardBytes;if(timing.forwardBytes)++forwardSamples;
   if(latestStripTiming.valid){
     ++stripSamples;if(latestStripTiming.fast)++fastSamples;stripWaitUs+=latestStripTiming.dmaWait;stripSubmitUs+=latestStripTiming.submit;
     uint32_t spent=latestStripTiming.dmaWait+latestStripTiming.submit;
@@ -106,7 +106,7 @@ static void sampleFrame(uint32_t readTime,uint32_t waitTime,uint32_t drawTime,bo
   if(elapsed>=2000){
     measuredFps=uint16_t(uint64_t(sampleFrames)*10000/elapsed);
     Serial.printf("PERF: %s %s %u.%u FPS | read %u us (index %u seek %u IO %u) | wait %u us | decode+LCD %u us | JPEG %u bytes | prefetch %u/%u | SD %u MHz | %s\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,(unsigned)(readUs/sampleFrames),(unsigned)(indexUs/sampleFrames),(unsigned)(seekUs/sampleFrames),(unsigned)(ioUs/sampleFrames),(unsigned)(waitUs/sampleFrames),(unsigned)(drawUs/sampleFrames),(unsigned)(jpegBytes/sampleFrames),(unsigned)prefetchedSamples,(unsigned)sampleFrames,sdClockHz/1000000,indexedVideo?"indexed":"legacy");
-    if(indexedVideo)Serial.printf("SDIO: %s | file read %u bytes/frame | JPEG %u bytes/frame\n",boostMode()?"direct":"window",(unsigned)(sdBytes/sampleFrames),(unsigned)(jpegBytes/sampleFrames));
+    if(indexedVideo)Serial.printf("SDIO: %s | file read %u bytes/frame | JPEG %u bytes/frame | forward discard %u bytes/frame (%u/%u)\n",boostMode()?"forward/direct":"window",(unsigned)(sdBytes/sampleFrames),(unsigned)(jpegBytes/sampleFrames),(unsigned)(forwardBytes/sampleFrames),(unsigned)forwardSamples,(unsigned)sampleFrames);
     if(stripSamples)Serial.printf("STRIP: %u MHz | CPU+other %u us | DMA wait %u us | submit %u us | %u/%u frames | JPEGDEC %u/%u\n",videoClocks[videoSpeed]/1000000,(unsigned)(stripCpuUs/stripSamples),(unsigned)(stripWaitUs/stripSamples),(unsigned)(stripSubmitUs/stripSamples),(unsigned)stripSamples,(unsigned)sampleFrames,(unsigned)fastSamples,(unsigned)stripSamples);
     resetSample(false);
   }
@@ -189,8 +189,33 @@ static bool openIndex(const String &path) {
 // Long or backward seeks still jump directly to the indexed byte offset.
 static bool readIndexedBytes(uint32_t at,uint8_t *dest,size_t len,ReadTiming &timing){
   if(boostMode()||!readWindow){
+    // A short skipped-frame gap is often cheaper to read sequentially
+    // than to make FAT traverse its cluster chain again. The destination
+    // is exclusively owned by this read, so reuse it as discard scratch.
+    // Only Best mode at a fast SD clock uses this bounded experiment.
+    constexpr uint32_t MAX_FORWARD=24576;
+    uint32_t here=uint32_t(file.position());
+    if(boostMode()&&sdClockHz>=8000000&&here<at&&at-here<=MAX_FORWARD){
+      size_t gap=at-here;
+      // When both fit, a single bulk read avoids an extra SD transaction.
+      if(compactBuffers&&gap+len<=frameCapacity){
+        uint32_t begin=micros();size_t got=file.read(dest,gap+len);timing.io+=micros()-begin;
+        if(got<=gap+len){timing.bytes+=got;timing.forwardBytes+=min(gap,got);}
+        if(got==gap+len){memmove(dest,dest+gap,len);return true;}
+        // Short read: fall through to a normal seek/read of the exact JPEG.
+      }else{
+        while(gap){
+          size_t chunk=min(gap,len);
+          uint32_t begin=micros();size_t got=file.read(dest,chunk);timing.io+=micros()-begin;
+          if(got>chunk)break;
+          timing.bytes+=got;timing.forwardBytes+=got;
+          if(got!=chunk)break;
+          gap-=got;
+        }
+      }
+    }
     uint32_t begin=micros();if(file.position()!=at&&!jump(at))return false;timing.seek+=micros()-begin;
-    begin=micros();size_t got=file.read(dest,len);timing.io+=micros()-begin;timing.bytes+=got;
+    begin=micros();size_t got=file.read(dest,len);timing.io+=micros()-begin;if(got<=len)timing.bytes+=got;
     if(got==len)return true;
     // A short direct read gets one retry through the original cache.
     if(!readWindow)return false;
