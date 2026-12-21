@@ -3,11 +3,12 @@
 #include "video.hpp"
 #include "audio.hpp"
 #include "version.hpp"
+#include "sunset_link.hpp"
 #include "ui.hpp"
 #include <math.h>
 #include <vector>
 
-enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate, Bluetooth, Audio };
+enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate, Bluetooth, Audio, Link };
 static Screen screen = Screen::Home;
 static UiCanvas ui;
 static Screen playerReturn = Screen::Videos;
@@ -190,7 +191,19 @@ static void drawSettings() {
   button(13,105,142,32,"Calibrate touch");button(161,105,146,32,String("LCD: ")+videoSpeedLabel());
   button(13,143,142,32,"Retry SD card");
   button(161,143,146,32,String(sdFastMode?"Fast SD":"Safe SD")+(sdReady?String(" (")+String(sdClockHz/1000000)+"M)":String("")));
-  button(13,181,294,35,"Bluetooth headphones");
+  button(13,181,142,35,"Bluetooth");button(161,181,146,35,"Sunset Link");
+}
+static uint32_t lastLinkDraw=0;
+static void drawLink(){
+  auto v=linkView();header("Sunset Link");
+  center(v.connected?"DevKit detected":"Searching for DevKit...",160,62,v.connected?ACCENT:MUTED,1);
+  label("Serial link: 921600 baud",14,83);
+  label(String("DevKit free RAM: ")+(v.connected?String(v.heap/1024)+" KB":"--"),14,104);
+  label(String("Round trip: ")+(v.connected?String(v.rttMs)+" ms":"--"),14,125);
+  label(String("Verified: ")+String(v.verifiedBytes/1024)+" / 32 KB",14,146);
+  label(String("Rate: ")+String(v.rate/1024)+" KB/s  Errors: "+String(v.errors),14,167);
+  button(13,191,294,34,v.testing?"Testing...":"Test transfer",v.connected?CARD:LINE);
+  lastLinkDraw=millis();
 }
 static void drawBluetooth(){
   auto v=bluetoothView();header("Bluetooth");
@@ -231,6 +244,7 @@ static void drawCalibrate() {
 static void changeScreen(Screen next) {
   if(screen==Screen::Player && next!=Screen::Player)closeVideo();
   if(screen==Screen::Audio&&next!=Screen::Audio)bluetoothCloseAudio();
+  if(screen==Screen::Link&&next!=Screen::Link)linkStop();
   screen=next;notice="";
   switch(screen) {
     case Screen::Home:drawHome();break;
@@ -240,6 +254,7 @@ static void changeScreen(Screen next) {
     case Screen::Calculator:drawCalculator();break;
     case Screen::Settings:drawSettings();break;
     case Screen::Bluetooth:btPage=0;drawBluetooth();break;
+    case Screen::Link:linkStart();drawLink();break;
     case Screen::Audio:drawAudio();break;
     case Screen::Calibrate:calStep=0;drawCalibrate();break;
     default:break;
@@ -287,7 +302,7 @@ static void onTap(int x,int y) {
     return;
   }
   if(screen!=Screen::Home&&y<43&&x<51){
-    if(screen==Screen::Bluetooth)changeScreen(Screen::Settings);
+    if(screen==Screen::Bluetooth||screen==Screen::Link)changeScreen(Screen::Settings);
     else if(screen==Screen::Audio){bluetoothCloseAudio();screen=Screen::Files;drawBrowser();}
     else changeScreen(Screen::Home);
     return;
@@ -311,9 +326,10 @@ static void onTap(int x,int y) {
     if(y>=68&&y<98){if(x<60)setBrightness(max(25,int(brightness)-25));else if(x>260)setBrightness(min(255,int(brightness)+25));drawSettings();}
     else if(y>=105&&y<137){if(x<156)changeScreen(Screen::Calibrate);else{cycleVideoSpeed();drawSettings();}}
     else if(y>=143&&y<175){if(x>=161)sdFastMode=!sdFastMode;cardChecked=true;mountCard();drawSettings();}
-    else if(y>=181&&y<216)changeScreen(Screen::Bluetooth);
+    else if(y>=181&&y<216)changeScreen(x<156?Screen::Bluetooth:Screen::Link);
     return;
   }
+  if(screen==Screen::Link){if(y>=191&&y<225)linkTest();drawLink();return;}
   if(screen==Screen::Bluetooth){
     auto v=bluetoothView();
     if(v.connected){
@@ -359,6 +375,8 @@ void setup() {
 }
 void loop() {
   bluetoothTick();
+  linkTick();
+  if(screen==Screen::Link&&!linkView().testing&&millis()-lastLinkDraw>=350)drawLink();
   if((screen==Screen::Bluetooth||screen==Screen::Audio)&&millis()-lastBtDraw>=500){
     auto v=bluetoothView();
     bool changed=v.count!=lastBtView.count||v.scanning!=lastBtView.scanning||v.connected!=lastBtView.connected||
