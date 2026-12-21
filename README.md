@@ -1,3 +1,14 @@
+## Sunset 0.4.2 - Standalone video memory optimization
+
+The 0.4.1 hardware benchmark confirmed JPEGDEC and parallel prefetch worked
+with Link enabled (12.6 FPS Fast, 11.4 FPS Normal, portrait). Standalone
+playback still used the old oversized buffers and fell back to 8.7/8 FPS.
+All indexed videos now use the compact allocation strategy, independently
+of the Link setting. If the renderer fails after optional prefetch has
+been allocated, release prefetch and retry the fast renderer once.
+Existing media files, the converter and the v0.4.0 helper are unchanged.
+Actual standalone FPS needs hardware validation.
+
 ## Sunset 0.4.1 — Link video memory optimization
 
 CYD-only firmware update; the 0.4.0 SunsetLink helper is compatible and does

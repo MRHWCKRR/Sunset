@@ -222,8 +222,8 @@ static int readIndexedFrame(uint32_t target,uint8_t *dest,ReadTiming &timing){
   timing.index=micros()-t;
   if(end<=begin||end-begin<4||end-begin>FRAME_MAX)return -1;
   size_t len=end-begin;
+  if(compactBuffers&&len>frameCapacity)return -1;
   if(dest==frame){if(!ensureFrameCapacity(len))return -1;dest=frame;}
-  else if(compactBuffers&&len>frameCapacity)return -1;
   if(!readIndexedBytes(begin,dest,len,timing)||dest[0]!=0xff||dest[1]!=0xd8||dest[len-2]!=0xff||dest[len-1]!=0xd9)return -1;
   return int(len);
 }
@@ -248,11 +248,11 @@ static bool preparePrefetch(){
   return false;
 #else
   if(memoryLimited||prefetchDisabled||!indexedVideo||!parallelMode()||overlay)return false;
-  // When Link is enabled, reserve the actual maximum indexed JPEG length
+  // Reserve the actual maximum indexed JPEG length
   // for each buffer instead of two 64 KiB allocations. Let the first fast
   // render allocate its decoder and DMA strips before the worker competes.
   if(compactBuffers&&!prefetchBuffer){
-    if(!latestStripTiming.fast)return false;
+    if(!latestStripTiming.valid)return false;
     if(ESP.getFreeHeap()<frameCapacity+12288){prefetchDisabled=true;Serial.println("Video: compact prefetch skipped (heap reserve)");return false;}
   }
   if(!prefetchBuffer){
@@ -372,10 +372,10 @@ bool openVideo(const String &path,IndexProgress progress) {
   if(!file||file.isDirectory()||!file.size()||file.size()>UINT32_MAX){fail("Cannot open video");return false;}
   videoBytes=uint32_t(file.size());
   memoryLimited=audioLocalBluetoothEnabled();
-  compactBuffers=linkView().enabled;
+  indexedVideo=openIndex(stem+".idx");
+  compactBuffers=indexedVideo||linkView().enabled;
   if(!memoryLimited&&!compactBuffers&&!ensureFrameCapacity(FRAME_MAX)){memoryLimited=true;frameMemoryFailed=false;}
   prefetchDisabled=memoryLimited;
-  indexedVideo=openIndex(stem+".idx");
   if(indexedVideo&&(memoryLimited||compactBuffers)){
     // Measure the largest indexed frame up front, so audio cannot fragment
     // the heap before a larger frame is encountered later in playback.
@@ -402,7 +402,7 @@ bool openVideo(const String &path,IndexProgress progress) {
   }
   if(!indexedVideo&&!jump(0)){fail("Cannot rewind video");return false;}
   Serial.printf("Video: %s memory mode, JPEG buffer %u bytes, heap %u, largest %u\n",memoryLimited?"reduced":"normal",(unsigned)frameCapacity,ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
-  if(compactBuffers)Serial.printf("Video: Link compact buffers enabled, JPEG capacity %u, cache %u, heap %u\n",(unsigned)frameCapacity,readWindow?(unsigned)WINDOW_SIZE:0,ESP.getFreeHeap());
+  if(compactBuffers)Serial.printf("Video: compact buffers enabled, JPEG capacity %u, cache %u, heap %u\n",(unsigned)frameCapacity,readWindow?(unsigned)WINDOW_SIZE:0,ESP.getFreeHeap());
   setVideoPortrait(sourceHeight>sourceWidth);
   Serial.printf("Video: %u frames at %u fps, %dx%d (%s)\n",totalFrames,videoFps,sourceWidth,sourceHeight,videoPortrait?"portrait":"landscape");
   audioSidecar=stem+".audio.pcm";audioLastFrame=audioStartFrame=0;
@@ -416,6 +416,13 @@ bool openVideo(const String &path,IndexProgress progress) {
   }
   tft.setDisplayClock(videoClocks[videoSpeed]);tft.fillScreen(TFT_BLACK);mediaClock.start(0,videoFps,millis());if(videoAudio)bluetoothSetPaused(false);lastTimingLog=millis();resetSample(true);playback=Playback::Playing;return true;
 }
+// Decoder and DMA allocations always take priority over optional prefetch.
+static bool dropCompactPrefetch(){
+  if(!compactBuffers||!prefetchBuffer)return false;
+  drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;prefetchDisabled=true;
+  releaseVideoStrips();Serial.println("Video: retrying fast renderer without prefetch");
+  return true;
+}
 bool redrawVideo() {
   latestStripTiming=StripTiming{};
   if(!frame||!lastLen)return false;
@@ -428,6 +435,7 @@ bool redrawVideo() {
   // Preserve the old Turbo+ path for native resolution comparisons.
   if(!memoryLimited&&boostMode()&&!overlay&&!boostFailed&&r.scale>=1.0f&&r.scale<=2.0f){
     if(drawTurboScaled(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,r.w,r.h,latestStripTiming))return true;
+    if(dropCompactPrefetch()&&drawTurboScaled(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,r.w,r.h,latestStripTiming))return true;
     boostFailed=true;releaseVideoStrips();Serial.println("Video: Boost renderer unavailable; using normal renderer");
   }
   // Only full, unclipped Native+ frames use strip DMA; normal Native and
@@ -435,6 +443,7 @@ bool redrawVideo() {
   if(!memoryLimited&&videoMode>=4&&r.scale==1.0f&&!overlay&&!stripFailed){
     if(videoMode>=6&&!turboFailed){
       if(drawTurboStrips(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,latestStripTiming))return true;
+      if(dropCompactPrefetch()&&drawTurboStrips(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,latestStripTiming))return true;
       turboFailed=true;releaseVideoStrips();Serial.println("Video: JPEGDEC unavailable; using original strip decoder");
     }
     if(drawNativeStrips(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,latestStripTiming))return true;
