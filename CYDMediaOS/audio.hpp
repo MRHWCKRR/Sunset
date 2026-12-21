@@ -18,3 +18,6 @@ void bluetoothTick();
 bool bluetoothOpenAudio(const String &path);
 void bluetoothCloseAudio();
 void bluetoothToggleAudio();
+void audioInitVolume();
+uint8_t audioVolume();
+void audioSetVolume(uint8_t value);

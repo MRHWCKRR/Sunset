@@ -10,7 +10,8 @@ WifiNetwork networks[MAX_NETWORKS]{};
 WifiView view{};
 bool radio=false,paused=false,rememberPending=false,joinPending=false,hasSession=false,startedSntp=false;
 char sessionSsid[33]{},sessionPass[65]{};
-uint32_t actionAt=0,lastPoll=0,syncAt=0;
+uint32_t actionAt=0,lastPoll=0,syncAt=0,retryAt=0;
+uint8_t retryCount=0;bool retryPending=false;
 std::atomic<uint32_t> syncedEvent{0},staReason{0},staAssociated{0};
 bool eventRegistered=false;
 int lastStatus=-1;
@@ -40,6 +41,7 @@ void stopSync(){
   view.syncing=false;
 }
 void stopRadio(){
+  retryPending=false;
   stopSync();
   if(radio){WiFi.scanDelete();WiFi.disconnect(false,false);WiFi.mode(WIFI_OFF);radio=false;}
   view.ip[0]=0;view.count=0;
@@ -53,6 +55,7 @@ bool startRadio(){
   radio=true;WiFi.setAutoReconnect(false);return true;
 }
 void connectSession(){
+  retryPending=false;
   if(!hasSession||!startRadio())return;
   WiFi.scanDelete();view.count=0;view.ip[0]=0;
   copyText(view.ssid,sizeof(view.ssid),sessionSsid);
@@ -68,9 +71,17 @@ void connectSession(){
   actionAt=millis();state(WifiState::Connecting,"Connecting...");
 }
 void resumeRadio(){
+  retryCount=0;retryPending=false;
   if(!view.enabled||paused)return;
   if(hasSession)connectSession();
   else state(WifiState::Idle,"Tap Scan to find Wi-Fi");
+}
+void scheduleRetry(){
+  if(!hasSession||retryCount>=3)return;
+  ++retryCount;retryPending=true;
+  retryAt=millis()+uint32_t(3000UL<<(retryCount-1));
+  state(WifiState::Failed,"Reconnecting shortly...");
+  Serial.printf("WiFi: reconnect attempt %u scheduled\n",retryCount);
 }
 void finishScan(int n){
   view.count=0;
@@ -118,7 +129,7 @@ void wifiSetPaused(bool pause){
 void wifiScan(){
   if(!view.enabled||paused||view.state==WifiState::Scanning||view.state==WifiState::Connecting||view.state==WifiState::Connected)return;
   if(!startRadio())return;
-  WiFi.scanDelete();view.count=0;view.disconnectReason=0;view.staStatus=0;view.associated=false;
+  retryPending=false;WiFi.scanDelete();view.count=0;view.disconnectReason=0;view.staStatus=0;view.associated=false;
   int n=WiFi.scanNetworks(true,false,false,200);
   if(n==WIFI_SCAN_RUNNING){actionAt=millis();state(WifiState::Scanning,"Scanning...");}
   else finishScan(n);
@@ -128,7 +139,19 @@ bool wifiJoin(const char *ssid,const char *password,bool remember){
   if(!view.enabled||paused||!ssid||!ssid[0]||strlen(ssid)>32||!password||strlen(password)>64)return false;
   if(!startRadio())return false;
   copyText(sessionSsid,sizeof(sessionSsid),ssid);copyText(sessionPass,sizeof(sessionPass),password);
-  hasSession=true;rememberPending=remember;joinPending=true;connectSession();return true;
+  hasSession=true;rememberPending=remember;joinPending=true;retryCount=0;connectSession();return true;
+}
+void wifiDisconnect(){
+  stopRadio();hasSession=false;rememberPending=false;joinPending=false;retryCount=0;
+  memset(sessionSsid,0,sizeof(sessionSsid));memset(sessionPass,0,sizeof(sessionPass));view.ssid[0]=0;
+  state(!view.enabled?WifiState::Off:paused?WifiState::Paused:WifiState::Idle,"Disconnected");
+}
+bool wifiRetrySaved(){
+  if(!view.enabled||paused||!view.remembered||view.state==WifiState::Connecting||view.state==WifiState::Scanning||view.state==WifiState::Connected)return false;
+  String name=prefs.getString("wifiSSID",""),pass=prefs.getString("wifiPass","");
+  if(!name.length())return false;
+  copyText(sessionSsid,sizeof(sessionSsid),name.c_str());copyText(sessionPass,sizeof(sessionPass),pass.c_str());
+  hasSession=true;joinPending=false;rememberPending=false;retryCount=0;connectSession();return true;
 }
 void wifiForget(){
   stopRadio();prefs.remove("wifiSSID");prefs.remove("wifiPass");
@@ -160,6 +183,7 @@ void wifiTick(){
     if(!view.autoTime)stopSync();
   }
   if(view.syncing&&now-syncAt>20000){view.syncing=false;view.syncFailed=true;changed();if(!view.autoTime)stopSync();}
+  if(retryPending&&view.enabled&&!paused&&int32_t(now-retryAt)>=0){connectSession();return;}
   if(!radio||now-lastPoll<150)return;lastPoll=now;
   if(view.state==WifiState::Scanning){
     int n=WiFi.scanComplete();
@@ -179,17 +203,18 @@ void wifiTick(){
         prefs.putString("wifiSSID",sessionSsid);prefs.putString("wifiPass",sessionPass);view.remembered=true;changed();
       }
       else if(joinPending){prefs.remove("wifiSSID");prefs.remove("wifiPass");view.remembered=false;changed();}
-      joinPending=false;rememberPending=false;
+      joinPending=false;rememberPending=false;retryCount=0;retryPending=false;
       if(view.autoTime)wifiSyncTime();
     }else if(now-actionAt>35000||
              (now-actionAt>4000&&(reason==15||reason==202||reason==204||reason==210||reason==211))){
       Serial.printf("WiFi: join failed, status=%d reason=%u associated=%u\n",currentStatus,reason,associated);
       const char *failure=connectionFailure(reason,associated,currentStatus);
-      WiFi.disconnect(false,false);hasSession=false;rememberPending=false;joinPending=false;
-      memset(sessionPass,0,sizeof(sessionPass));state(WifiState::Failed,failure);
+      WiFi.disconnect(false,false);bool retryable=!joinPending&&hasSession&&reason!=15&&reason!=202&&reason!=204&&reason!=210&&reason!=211&&retryCount<3;
+      rememberPending=false;joinPending=false;
+      if(retryable)scheduleRetry();else{hasSession=false;memset(sessionPass,0,sizeof(sessionPass));state(WifiState::Failed,failure);}
     }
   }else if(view.state==WifiState::Connected&&WiFi.status()!=WL_CONNECTED){
     stopSync();view.ip[0]=0;
-    if(hasSession)connectSession();else state(WifiState::Idle,"Disconnected");
+    if(hasSession){retryCount=0;scheduleRetry();}else state(WifiState::Idle,"Disconnected");
   }
 }

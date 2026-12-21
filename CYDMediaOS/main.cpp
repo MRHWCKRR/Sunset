@@ -9,13 +9,16 @@
 #include <math.h>
 #include <vector>
 
-enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate, Bluetooth, Audio, Link, Extensions, WifiExplorer, WifiNetworks, WifiPassword };
+enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate, Bluetooth, Audio, Link, Extensions, WifiExplorer, WifiNetworks, WifiPassword, Quick };
 static Screen screen = Screen::Home;
 static UiCanvas ui;
 static Screen playerReturn = Screen::Videos, linkReturn=Screen::Settings;
-static const uint16_t BG=0x0862, CARD=0x1927, LINE=0x29CA, WHITE=0xF79E, MUTED=0x9D14, ACCENT=0x5DFF;
+static const uint16_t BG=0x10A4, CARD=0x1948, LINE=0x2A2C, WHITE=0xF7DF, MUTED=0xA533, ACCENT=0xFC49, OK=0x7EAC;
 static bool touchDown = false, bootDown = false, calibrationFromSettings=false;
 static bool cardChecked = false;
+static uint32_t lastActivity=0,shadeLast=0; static uint8_t sleepChoice=3; static bool screenSleeping=false,shadeTracking=false; static int shadeStartY=0;
+static constexpr uint16_t sleepSeconds[]={0,30,60,120,300};
+static const char *sleepLabels[]={"Never","30 sec","1 min","2 min","5 min"};
 static bool playerControls = false, scrubbing = false, resumeAfterScrub = false;
 static uint32_t scrubFrame=0, lastControlAction=0, lastTimelineDraw=0, lastScrubRead=0;
 static uint32_t lastClock = 0;
@@ -58,14 +61,78 @@ static bool isVideo(String s) { s.toLowerCase(); return s.endsWith(".mjpeg"); }
 static String parentFolder(const String &path) { int p=path.lastIndexOf('/'); return p<=0?String("/"):path.substring(0,p); }
 static int timeMinutes() { int internetMinutes;if(wifiLocalTime(internetMinutes))return internetMinutes; return (clockBaseMinutes + (millis()-clockBaseMs)/60000UL)%1440; }
 static String timeString() { int m=timeMinutes(); char buf[8]; snprintf(buf,sizeof(buf),"%02d:%02d",m/60,m%60); return String(buf); }
-static void drawHome() {
-  ui.fillScreen(BG); label("Sunset",14,12,WHITE,2); label(SUNSET_VERSION,94,17,MUTED);
-  label((clockSet||wifiView().timeValid)?timeString():"--:--",268,17,MUTED); ui.drawFastHLine(12,42,296,LINE);
+static uint32_t lastHomeSignature=0;
+static uint32_t homeSignature(){
+  auto w=wifiView();auto l=linkView();auto b=bluetoothView();
+  return uint32_t(timeMinutes()) | uint32_t(clockSet||w.timeValid)<<11 | uint32_t(w.state)<<12 |
+         uint32_t(b.enabled)<<16 | uint32_t(b.connected)<<17 | uint32_t(l.enabled)<<18 |
+         uint32_t(l.synced)<<19 | uint32_t(sdReady)<<20 | uint32_t(cardChecked)<<21;
+}
+static void statusItem(int x,const char *name,bool active,bool pending=false){
+  ui.fillCircle(x,13,3,active?OK:pending?ACCENT:MUTED);label(name,x+7,9,active?WHITE:MUTED);
+}
+static void drawStatusBar(){
+  auto w=wifiView();auto b=bluetoothView();auto l=linkView();
+  ui.fillRect(0,0,320,26,CARD);
+  label((clockSet||w.timeValid)?timeString():"--:--",12,9,WHITE);
+  statusItem(138,"WiFi",w.state==WifiState::Connected,w.enabled);
+  statusItem(184,"BT",b.connected,b.enabled);
+  statusItem(219,"Link",l.synced,l.enabled);
+  statusItem(270,"SD",sdReady,cardChecked&&!sdReady);
+  ui.fillRoundRect(151,22,18,2,1,MUTED);
+  lastHomeSignature=homeSignature();
+}
+static void appIcon(int id,int cx,int cy,uint16_t color){
+  ui.fillRoundRect(cx-19,cy-19,38,38,8,color);
+  switch(id){
+    case 0:
+      ui.fillRoundRect(cx-12,cy-9,24,18,3,BG);ui.fillTriangle(cx-4,cy-6,cx-4,cy+6,cx+7,cy,WHITE);break;
+    case 1:
+      ui.fillRoundRect(cx-13,cy-9,12,7,2,BG);ui.fillRoundRect(cx-13,cy-5,26,15,3,BG);ui.drawFastHLine(cx-10,cy-2,20,WHITE);break;
+    case 2:
+      ui.fillCircle(cx,cy,12,BG);ui.drawFastVLine(cx,cy-8,9,WHITE);ui.drawFastHLine(cx,cy,7,WHITE);break;
+    case 3:
+      ui.fillRoundRect(cx-10,cy-13,20,26,3,BG);ui.fillRect(cx-7,cy-10,14,6,WHITE);
+      for(int r=0;r<3;++r)for(int c=0;c<3;++c)ui.fillRoundRect(cx-7+c*5,cy-1+r*4,4,3,1,WHITE);break;
+    case 4:
+      for(int i=0;i<8;++i){const int dx[]={0,7,10,7,0,-7,-10,-7},dy[]={-10,-7,0,7,10,7,0,-7};ui.fillCircle(cx+dx[i],cy+dy[i],4,BG);}
+      ui.fillCircle(cx,cy,10,BG);ui.fillCircle(cx,cy,5,color);break;
+    case 5:
+      for(int r=0;r<2;++r)for(int c=0;c<2;++c)ui.fillRoundRect(cx-12+c*13,cy-12+r*13,11,11,3,BG);break;
+    case 6: // Wi-Fi explorer
+      ui.drawCircle(cx,cy,13,BG);ui.drawCircle(cx,cy,8,BG);ui.fillCircle(cx,cy,3,BG);ui.drawFastHLine(cx-14,cy,28,BG);break;
+  }
+}
+static void drawHome(){
+  ui.fillScreen(BG);drawStatusBar();
+  label("Sunset",12,36,WHITE,2);label(SUNSET_VERSION,97,42,MUTED);
   const char *titles[]={"Videos","Files","Clock","Calculator","Settings","Extensions"};
-  const char *icons[]={">","=","O","+","*","~"};
-  for(int i=0;i<6;i++) { int x=12+(i%3)*100,y=53+(i/3)*88; ui.fillRoundRect(x,y,96,78,9,CARD);
-    center(icons[i],x+48,y+28,ACCENT,3); center(titles[i],x+48,y+61,WHITE); }
-  label(sdReady?"SD ready":cardChecked?"No SD card":"SD not checked",14,218,MUTED); label("Media OS",245,218,MUTED);
+  const uint16_t colors[]={0xFD0D,0xE66D,0x6E5C,0xB39D,0xAEBB,0x76D1};
+  for(int i=0;i<6;++i){
+    int x=10+(i%3)*102,y=65+(i/3)*76;
+    ui.fillRoundRect(x,y,96,70,9,CARD);
+    appIcon(i,x+48,y+25,colors[i]);center(titles[i],x+48,y+57,WHITE);
+  }
+  label(sdReady?"SD ready":cardChecked?"No SD card":"SD not checked",12,222,MUTED);
+  label("Swipe down for controls",172,222,MUTED);
+}
+static uint32_t quickSignature=0;
+static uint32_t controlSignature(){return homeSignature() ^ (uint32_t(brightness)<<22) ^ (uint32_t(audioVolume())*2654435761UL);}
+static void drawQuick(){
+  header("Quick controls");
+  auto w=wifiView();auto b=bluetoothView();auto l=linkView();
+  label((clockSet||w.timeValid)?timeString():"--:--",272,18,MUTED);
+  button(12,52,145,42,w.state==WifiState::Connected?"Wi-Fi connected":w.enabled?"Wi-Fi on":"Wi-Fi off",w.enabled?LINE:CARD);
+  button(163,52,145,42,b.connected?"Headphones connected":b.enabled?"Bluetooth on":"Bluetooth off",b.enabled?LINE:CARD);
+  button(12,100,145,38,l.synced?"Link synced":l.enabled?"Link on":"Link off",l.enabled?LINE:CARD);
+  button(163,100,145,38,"Settings");
+  label("Brightness",12,150);label(String(brightness*100/255)+"%",270,150,MUTED);
+  button(12,165,44,26,"-");button(264,165,44,26,"+");
+  ui.fillRoundRect(64,176,192,5,2,LINE);ui.fillRoundRect(64,176,max(1,int(brightness)*192/255),5,2,ACCENT);
+  label("Volume",12,198);label(String(audioVolume())+"%",270,198,MUTED);
+  button(12,211,44,24,"-");button(264,211,44,24,"+");
+  ui.fillRoundRect(64,220,192,5,2,LINE);if(audioVolume())ui.fillRoundRect(64,220,max(1,int(audioVolume())*192/100),5,2,ACCENT);
+  quickSignature=controlSignature();
 }
 static void loadFolder() {
   entries.clear(); page=0; truncated=false;
@@ -210,8 +277,9 @@ static void drawSettings(){
       label("Brightness",107,57);label(String(brightness*100/255)+"%",276,57,MUTED);
       button(107,76,37,28,"-");button(270,76,38,28,"+");
       ui.fillRoundRect(150,87,114,6,3,LINE);ui.fillRoundRect(150,87,max(1,int(brightness)*114/255),6,3,ACCENT);
-      label("LCD clock",107,120,MUTED);button(107,135,201,29,String(videoSpeedLabel()));
-      button(107,180,201,32,"Calibrate touch");break;
+      button(107,116,201,28,String("LCD: ")+videoSpeedLabel());
+      button(107,152,201,30,"Calibrate touch");
+      button(107,190,201,32,String("Screen sleep: ")+sleepLabels[sleepChoice]);break;
     case SettingsTab::WiFi:
       label("On-device Wi-Fi",107,57,WHITE);
       button(107,75,201,28,w.enabled?"Wi-Fi: ON":"Wi-Fi: OFF",w.enabled?LINE:CARD);
@@ -261,7 +329,7 @@ static void drawWifiNetworks(){
   if(w.state==WifiState::Connected){
     center(shortName(String(w.ssid),30),160,100,WHITE,2);
     center(String("IP: ")+w.ip,160,136,MUTED);
-    button(13,183,294,33,"Disconnect and forget"); 
+    button(13,183,143,33,"Disconnect");button(164,183,143,33,"Forget network"); 
   }else if(w.state==WifiState::Off||w.state==WifiState::Paused){
     center(w.state==WifiState::Off?"Enable Wi-Fi in Settings":"Wi-Fi paused for media / Bluetooth",160,117,MUTED);
   }else{
@@ -281,7 +349,7 @@ static void drawWifiNetworks(){
       label(net.secure?"Secured":"Open",16,y+15,MUTED);
     }
     button(10,205,70,27,"Prev");button(240,205,70,27,"Next");
-    center(String(wifiPage+1)+"/"+String(max(1,(int(w.count)+3)/4)),160,218,MUTED);
+    if(w.remembered&&!w.count&&w.state!=WifiState::Scanning&&w.state!=WifiState::Connecting)button(88,205,144,27,"Retry saved");else center(String(wifiPage+1)+"/"+String(max(1,(int(w.count)+3)/4)),160,218,MUTED);
   }
   wifiPageRevision=w.revision;
 }
@@ -326,7 +394,7 @@ static void drawExtensions(){
   button(226,48,82,25,"Link");
   // Add future extension app tiles here; each has its own screen and capability.
   ui.fillRoundRect(12,83,142,86,8,CARD);
-  center("~",83,105,linkCanScan()?ACCENT:MUTED,3);
+  appIcon(6,83,105,linkCanScan()?0x76D1:MUTED);
   center("Wi-Fi Explorer",83,141,WHITE);
   center(linkCanScan()?"Available":"Module required",83,156,MUTED);
   lastExtDraw=millis();lastExtEnabled=v.enabled;lastExtConnected=v.connected;lastExtSynced=v.synced;lastExtCap=linkCanScan();
@@ -394,8 +462,9 @@ static void drawAudio(){
   center(shortName(currentAudio.substring(currentAudio.lastIndexOf('/')+1),40),160,77,WHITE);
   center(v.audioPlaying?(v.audioPaused?"Paused":"Playing via Bluetooth"):"Stopped",160,110,ACCENT);
   center("PCM / 44.1 kHz stereo",160,140,MUTED);
-  button(13,167,142,44,v.audioPlaying?(v.audioPaused?"Resume":"Pause"):"Replay");
-  button(161,167,146,44,"Stop");
+  button(13,157,142,33,v.audioPlaying?(v.audioPaused?"Resume":"Pause"):"Replay");
+  button(161,157,146,33,"Stop");
+  button(13,202,50,30,"-");button(257,202,50,30,"+");center(String("Volume ")+String(audioVolume())+"%",160,217,MUTED);
   lastBtView=v;lastBtDraw=millis();
 }
 static void drawCalibrate() {
@@ -412,6 +481,7 @@ static void changeScreen(Screen next) {
   screen=next;notice="";
   switch(screen) {
     case Screen::Home:drawHome();break;
+    case Screen::Quick:drawQuick();break;
     case Screen::Videos:if(!cardChecked){cardChecked=true;mountCard();}folder="/videos";loadFolder();drawBrowser();break;
     case Screen::Files:if(!cardChecked){cardChecked=true;mountCard();}folder="/";loadFolder();drawBrowser();break;
     case Screen::Clock:drawClock();break;
@@ -479,8 +549,15 @@ static void onTap(int x,int y) {
     else changeScreen(Screen::Home);
     return;
   }
-  if(screen==Screen::Home) { if(x<12||y<53||y>=219)return; int col=(x-12)/100,row=(y-53)/88; if(col>2||row>1)return;
+  if(screen==Screen::Home) { if(y<26){changeScreen(Screen::Quick);return;} if(x<10||y<65||y>=211)return; int col=(x-10)/102,row=(y-65)/76; if(col>2||row>1||(x-10)%102>=96||(y-65)%76>=70)return;
     const Screen apps[]={Screen::Videos,Screen::Files,Screen::Clock,Screen::Calculator,Screen::Settings,Screen::Extensions};int i=row*3+col;if(i<6)changeScreen(apps[i]);return; }
+  if(screen==Screen::Quick){
+    if(y>=52&&y<94){if(x<157)wifiSetEnabled(!wifiView().enabled);else if(x>=163){settingsTab=SettingsTab::Bluetooth;changeScreen(Screen::Bluetooth);return;}}
+    else if(y>=100&&y<138){if(x<157)linkSetEnabled(!linkView().enabled);else if(x>=163){changeScreen(Screen::Settings);return;}}
+    else if(y>=165&&y<191){if(x<56)setBrightness(max(25,int(brightness)-25));else if(x>=264)setBrightness(min(255,int(brightness)+25));else if(x>=64&&x<=256)setBrightness(constrain(25+(x-64)*230/192,25,255));}
+    else if(y>=211&&y<235){if(x<56)audioSetVolume(max(0,int(audioVolume())-5));else if(x>=264)audioSetVolume(min(100,int(audioVolume())+5));else if(x>=64&&x<=256)audioSetVolume((x-64)*100/192);}
+    drawQuick();return;
+  }
   if(screen==Screen::Files||screen==Screen::Videos) {
     if(y<43&&x>=260){cardChecked=true;mountCard();loadFolder();drawBrowser();return;}
     if(y>=204){if(x<80){if(folder!="/"){folder=parentFolder(folder);loadFolder();}}else if(x<150&&page>0)--page;else if(x>=170&&x<235&&(page+1)*4<entries.size())++page;notice="";drawBrowser();return;}
@@ -501,8 +578,9 @@ static void onTap(int x,int y) {
     switch(settingsTab){
       case SettingsTab::Display:
         if(y>=76&&y<104){if(x<145)setBrightness(max(25,int(brightness)-25));else if(x>=270)setBrightness(min(255,int(brightness)+25));}
-        else if(y>=135&&y<164)cycleVideoSpeed();
-        else if(y>=180&&y<212){calibrationFromSettings=true;changeScreen(Screen::Calibrate);return;}break;
+        else if(y>=116&&y<144)cycleVideoSpeed();
+        else if(y>=152&&y<182){calibrationFromSettings=true;changeScreen(Screen::Calibrate);return;}
+        else if(y>=190&&y<222){sleepChoice=(sleepChoice+1)%5;prefs.putUChar("screenSleep",sleepChoice);}break;
       case SettingsTab::WiFi:
         if(y>=75&&y<103)wifiSetEnabled(!w.enabled);
         else if(y>=169&&y<198){if(w.enabled){if(w.count==0&&w.state!=WifiState::Connected)wifiScan();changeScreen(Screen::WifiNetworks);return;}}
@@ -524,7 +602,7 @@ static void onTap(int x,int y) {
   }
   if(screen==Screen::WifiNetworks){
     auto w=wifiView();
-    if(w.state==WifiState::Connected&&y>=183&&y<216){wifiForget();drawWifiNetworks();return;}
+    if(w.state==WifiState::Connected&&y>=183&&y<216){if(x<160)wifiDisconnect();else wifiForget();drawWifiNetworks();return;}
     if(w.state==WifiState::Off||w.state==WifiState::Paused||w.state==WifiState::Connected)return;
     if(x>=236&&y>=49&&y<74){wifiPage=0;wifiScan();drawWifiNetworks();return;}
     if(y>=79&&y<195&&w.state!=WifiState::Scanning&&w.state!=WifiState::Connecting){
@@ -535,6 +613,7 @@ static void onTap(int x,int y) {
       }return;
     }
     if(y>=205&&y<232){
+      if(x>=88&&x<232&&w.remembered&&!w.count){wifiRetrySaved();drawWifiNetworks();return;}
       if(x<80&&wifiPage>0)--wifiPage;else if(x>=240&&(wifiPage+1)*4<w.count)++wifiPage;
       drawWifiNetworks();
     }return;
@@ -590,7 +669,8 @@ static void onTap(int x,int y) {
     }
     drawBluetooth();return;
   }
-  if(screen==Screen::Audio&&y>=167&&y<211){
+  if(screen==Screen::Audio&&y>=202&&y<232){if(x<63)audioSetVolume(max(0,int(audioVolume())-5));else if(x>=257)audioSetVolume(min(100,int(audioVolume())+5));drawAudio();return;}
+  if(screen==Screen::Audio&&y>=157&&y<190){
     if(x<156){if(bluetoothView().audioPlaying)bluetoothToggleAudio();else bluetoothOpenAudio(currentAudio);}
     else bluetoothCloseAudio();
     drawAudio();return;
@@ -608,7 +688,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);if(calibrationFromSettings){calibrationFromSettings=false;changeScreen(Screen::Settings);}else changeScreen(Screen::Home);
 }
 void setup() {
-  Serial.begin(115200);delay(100);Serial.println("Sunset OS " SUNSET_VERSION " booting");initBoard();initVideoSettings();clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
+  Serial.begin(115200);delay(100);Serial.println("Sunset OS " SUNSET_VERSION " booting");initBoard();initVideoSettings();audioInitVolume();sleepChoice=constrain(prefs.getUChar("screenSleep",3),0,4);clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
   tft.initSharedTouch();
@@ -617,6 +697,7 @@ void setup() {
 #endif
   changeScreen(prefs.getBytesLength("touch")==sizeof(touchMap)?Screen::Home:Screen::Calibrate);
   Serial.println("UI: first screen drawn");
+  setBacklightLevel(brightness);lastActivity=millis();
   linkInit();wifiInit();
   Serial.println("SD: deferred until Files or Videos opens");
   Serial.printf("CYD OS ready: %u free heap\n",ESP.getFreeHeap());
@@ -627,6 +708,24 @@ void loop() {
   wifiTick();
   linkSetActivity(screen==Screen::Player?LinkActivity::Video:screen==Screen::Audio?LinkActivity::Audio:LinkActivity::Idle);
   linkTick();
+  const bool physicalDown=digitalRead(36)==LOW,boot=digitalRead(0)==LOW;
+  if(screenSleeping){
+    if(physicalDown||boot){
+      screenSleeping=false;setBacklightLevel(brightness);lastActivity=millis();
+      touchDown=physicalDown;bootDown=boot;shadeTracking=false;
+      Serial.println("Sunset: display awake");
+    }
+    delay(15);return;
+  }
+  if(physicalDown||boot)lastActivity=millis();
+  bool activeWork=screen==Screen::Player||screen==Screen::Audio||screen==Screen::Calibrate||screen==Screen::WifiPassword;
+  if(!activeWork){auto idleWifi=wifiView();auto idleBt=bluetoothView();
+    activeWork=idleBt.scanning||idleBt.connecting||idleWifi.state==WifiState::Scanning||idleWifi.state==WifiState::Connecting||
+      linkView().testing||linkScanView().status==ScanStatus::Scanning;}
+  if(activeWork)lastActivity=millis();
+  if(sleepChoice&&!activeWork&&!physicalDown&&!boot&&millis()-lastActivity>=uint32_t(sleepSeconds[sleepChoice])*1000){
+    setBacklightLevel(0);screenSleeping=true;shadeTracking=false;Serial.println("Sunset: display asleep");delay(15);return;
+  }
   if(screen==Screen::Link&&!linkView().testing&&millis()-lastLinkDraw>=350){
     auto v=linkView();auto &old=lastLinkView;
     if(v.enabled!=old.enabled||v.connected!=old.connected||v.synced!=old.synced||
@@ -653,15 +752,47 @@ void loop() {
     lastBtDraw=millis();
     if(changed){if(screen==Screen::Bluetooth)drawBluetooth();else drawAudio();}
   }
-  bool boot=digitalRead(0)==LOW;if(boot&&!bootDown){if(screen==Screen::Calibrate){calibrationFromSettings=false;changeScreen(Screen::Home);}else if(screen==Screen::Home){calibrationFromSettings=false;changeScreen(Screen::Calibrate);}else changeScreen(Screen::Home);}bootDown=boot;
-  RawTouch raw;bool physicalDown=digitalRead(36)==LOW;
-  if(physicalDown&&!touchDown&&readRawTouch(raw)) {touchDown=true;if(screen==Screen::Calibrate)calibrationTap(raw);else {int x,y;mapTouch(raw,x,y);if(screen!=Screen::WifiPassword)Serial.printf("Touch: raw %d, %d -> %d, %d\n",raw.a,raw.b,x,y);onTap(x,y);}}
+  if(boot&&!bootDown){
+    if(screen==Screen::Calibrate){calibrationFromSettings=false;changeScreen(Screen::Home);}
+    else if(screen==Screen::Home){calibrationFromSettings=false;changeScreen(Screen::Calibrate);}
+    else changeScreen(Screen::Home);
+  }bootDown=boot;
+  RawTouch raw;
+  if(physicalDown&&!touchDown&&readRawTouch(raw)){
+    touchDown=true;
+    if(screen==Screen::Calibrate)calibrationTap(raw);
+    else{
+      int x,y;mapTouch(raw,x,y);
+      if((screen==Screen::Home&&y<26)||(screen==Screen::Quick&&y>=235)){
+        shadeTracking=true;shadeStartY=y;shadeLast=millis();
+      }else{
+        if(screen!=Screen::WifiPassword)Serial.printf("Touch: raw %d, %d -> %d, %d\n",raw.a,raw.b,x,y);
+        onTap(x,y);
+      }
+    }
+  }
+  if(physicalDown&&shadeTracking&&millis()-shadeLast>=35){
+    shadeLast=millis();
+    if(readRawTouch(raw)){int x,y;mapTouch(raw,x,y);
+      if(screen==Screen::Home&&y-shadeStartY>=25){shadeTracking=false;changeScreen(Screen::Quick);}
+      else if(screen==Screen::Quick&&shadeStartY-y>=25){shadeTracking=false;changeScreen(Screen::Home);}
+    }
+  }
   if(screen==Screen::Player&&scrubbing&&physicalDown&&millis()-lastScrubRead>=40){lastScrubRead=millis();if(readRawTouch(raw)){int x,y;mapTouch(raw,x,y);updateScrub(x);}}
-  if(!physicalDown){touchDown=false;if(screen==Screen::Player&&scrubbing){scrubbing=false;seekVideo(scrubFrame,resumeAfterScrub);lastControlAction=millis();drawPlayerOverlay();}}
+  if(!physicalDown){
+    touchDown=false;
+    if(shadeTracking){shadeTracking=false;if(screen==Screen::Home)changeScreen(Screen::Quick);}
+    if(screen==Screen::Player&&scrubbing){scrubbing=false;seekVideo(scrubFrame,resumeAfterScrub);lastControlAction=millis();drawPlayerOverlay();}
+  }
   if(screen==Screen::Player){
     if(playback==Playback::Playing){tickVideo();if(playback==Playback::Ended||playback==Playback::Error){lastControlAction=millis();drawPlayerOverlay();}}
     if(playerControls&&!scrubbing && playback==Playback::Playing){if(millis()-lastControlAction>=4500)hidePlayerOverlay();else if(millis()-lastTimelineDraw>=300)drawPlayerTimeline(false);}
   }
-  if((screen==Screen::Clock||screen==Screen::Home)&&millis()-lastClock>1000){lastClock=millis();static int lastMinute=-1;static bool lastNetTime=false;int m=timeMinutes();bool netTime=wifiView().timeValid;if(m!=lastMinute||netTime!=lastNetTime){lastMinute=m;lastNetTime=netTime;if(screen==Screen::Clock)drawClock();else drawHome();}}
+  if((screen==Screen::Clock||screen==Screen::Home||screen==Screen::Quick)&&millis()-lastClock>500){
+    lastClock=millis();static int lastMinute=-1;static bool lastNetTime=false;
+    if(screen==Screen::Home){if(homeSignature()!=lastHomeSignature)drawStatusBar();}
+    else if(screen==Screen::Quick){if(controlSignature()!=quickSignature)drawQuick();}
+    else{int m=timeMinutes();bool netTime=wifiView().timeValid;if(m!=lastMinute||netTime!=lastNetTime){lastMinute=m;lastNetTime=netTime;drawClock();}}
+  }
   delay(screen==Screen::Player&&playback==Playback::Playing?1:3);
 }

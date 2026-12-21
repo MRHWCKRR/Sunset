@@ -118,3 +118,4 @@ extern bool videoPortrait;
 void setVideoPortrait(bool portrait);
 int uiPhysicalY(int y);
 int uiLogicalY(int y);
+void setBacklightLevel(uint8_t value);

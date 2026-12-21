@@ -25,3 +25,5 @@ void wifiSetOffset(int minutes);
 void wifiSyncTime();
 bool wifiLocalTime(int &minutes);
 void wifiUseManualTime();
+void wifiDisconnect();
+bool wifiRetrySaved();

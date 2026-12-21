@@ -6,7 +6,7 @@ bool sdReady = false;
 bool sdFastMode = true;
 bool videoPortrait = false;
 uint32_t sdClockHz = 0;
-uint8_t brightness = 180;
+uint8_t brightness = 255;
 TouchMap touchMap{250, 3800, 3800, 250, false};
 static SPIClass sdBus(VSPI);
 static constexpr int SD_CS = 5;
@@ -68,14 +68,14 @@ void mapTouch(const RawTouch &p, int &x, int &y) {
 void saveTouchMap(const TouchMap &m) {
   touchMap = m; prefs.putBytes("touch", &touchMap, sizeof(touchMap));
 }
-void setBrightness(uint8_t value) {
-  brightness = value;
+void setBacklightLevel(uint8_t value) {
 #if CYD_40
   analogWrite(27, value);
 #else
   tft.setBrightness(value);
 #endif
-  prefs.putUChar("brightness", value);
+}
+void setBrightness(uint8_t value) { brightness = value; setBacklightLevel(value); prefs.putUChar("brightness",value);
 }
 // A read-only protocol check (CMD0 resets the card's SPI state, not its data).
 // R1=0x01 means the card is responding before FAT32 is even involved.
@@ -145,7 +145,7 @@ void initBoard() {
   pinMode(0, INPUT_PULLUP);
   Serial.println("Board: opening settings");
   prefs.begin(CYD_40 ? "cydos40" : "cydos", false);
-  brightness = constrain(prefs.getUChar("brightness", 180), 25, 255);
+  brightness = constrain(prefs.getUChar("brightness", 255), 25, 255);
   if (prefs.getBytesLength("touch") == sizeof(touchMap)) {
     TouchMap saved; prefs.getBytes("touch", &saved, sizeof(saved));
     if (abs(saved.x1-saved.x0) > 300 && abs(saved.y1-saved.y0) > 300) touchMap = saved;
@@ -155,7 +155,7 @@ void initBoard() {
   tft.init(); tft.setRotation(1);
 #if CYD_40
   // Match the proven diagnostic: GPIO27 high, no LovyanGFX PWM during boot.
-  digitalWrite(27, HIGH); brightness = 255;
+  digitalWrite(27, HIGH);
   Serial.println("LCD: BLUE before touch initialization");
   tft.fillScreen(TFT_BLUE); delay(1200);
 #else

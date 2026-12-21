@@ -1,4 +1,9 @@
 #include "audio.hpp"
+#include <atomic>
+namespace { std::atomic<uint32_t> volumePercent{25}; }
+void audioInitVolume(){volumePercent.store(constrain(prefs.getUChar("volume",25),0,100));}
+uint8_t audioVolume(){return uint8_t(volumePercent.load());}
+void audioSetVolume(uint8_t value){value=min(uint8_t(100),value);volumePercent.store(value);prefs.putUChar("volume",value);}
 #include <esp32-hal-bt.h>
 #include <esp_err.h>
 #include <esp_system.h>
@@ -107,7 +112,7 @@ static int32_t pcmCallback(uint8_t *data,int32_t len){
     for(int32_t i=0;i+3<len&&toneRemaining;i+=4){
       uint32_t phase=tonePhase%SAMPLE_RATE;
       int32_t tri=phase<SAMPLE_RATE/2?int32_t(phase):int32_t(SAMPLE_RATE-phase);
-      int16_t v=int16_t((tri*2400)/int32_t(SAMPLE_RATE/2)-1200);
+      int16_t v=int16_t((tri*9600)/int32_t(SAMPLE_RATE/2)-4800);
       data[i]=data[i+2]=uint8_t(v);data[i+1]=data[i+3]=uint8_t(uint16_t(v)>>8);
       tonePhase=(tonePhase+440)%SAMPLE_RATE;--toneRemaining;
     }
@@ -118,6 +123,8 @@ static int32_t pcmCallback(uint8_t *data,int32_t len){
     tail=(tail+take)%RING_SIZE;queued-=take;
   }
   portEXIT_CRITICAL(&mux);
+  const int gain=volumePercent.load();
+  if(gain!=100)for(int32_t i=0;i+1<len;i+=2){int16_t sample=int16_t(uint16_t(data[i])|(uint16_t(data[i+1])<<8));int16_t scaled=int32_t(sample)*gain/100;data[i]=uint8_t(scaled);data[i+1]=uint8_t(uint16_t(scaled)>>8);}
   return len;
 }
 static bool btStep(const char *step,esp_err_t err){
@@ -258,8 +265,7 @@ void bluetoothTick(){
     portENTER_CRITICAL(&mux);space=RING_SIZE-queued;portEXIT_CRITICAL(&mux);
     if(!atEnd&&space>=sizeof(tmp)){
       size_t n=audioFile.read(tmp,sizeof(tmp));n&=~size_t(3);
-      // Reduce amplitude to 25% before sending to headphones.
-      for(size_t i=0;i<n;i+=2){int16_t s=int16_t(uint16_t(tmp[i])|(uint16_t(tmp[i+1])<<8));s/=4;tmp[i]=uint8_t(s);tmp[i+1]=uint8_t(uint16_t(s)>>8);}
+
       portENTER_CRITICAL(&mux);
       if(ring&&audioPlaying){
         size_t a=min(n,RING_SIZE-head);memcpy(ring+head,tmp,a);memcpy(ring,tmp+a,n-a);head=(head+n)%RING_SIZE;queued+=n;
