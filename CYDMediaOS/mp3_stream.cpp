@@ -6,12 +6,12 @@
 #include "minimp3.h"
 
 namespace {
-constexpr size_t INPUT=8192, INDEX_CAP=256;
+constexpr size_t MP3_INPUT_BYTES=8192, INDEX_CAP=256;
 struct IndexEntry {uint32_t offset, output;};
 struct Decoder {
   File *file=nullptr;
   mp3dec_t dec{};
-  uint8_t input[INPUT];
+  uint8_t input[MP3_INPUT_BYTES];
   int16_t samples[MINIMP3_MAX_SAMPLES_PER_FRAME];
   // Lowest supported MPEG sample rate is 8 kHz: 576 samples -> 3176 at 44.1kHz.
   uint32_t used=0,offset=0,base=0,outputAt=0,outputEnd=0;
@@ -27,9 +27,9 @@ bool reset(uint32_t offset,uint32_t output){
 }
 bool frame(bool scan){
   for(int attempt=0;attempt<16;++attempt){
-    if(d->used<INPUT){
-      size_t n=d->file->read(d->input+d->used,INPUT-d->used);
-      if(n>INPUT-d->used)return false;d->used+=n;
+    if(d->used<MP3_INPUT_BYTES){
+      size_t n=d->file->read(d->input+d->used,MP3_INPUT_BYTES-d->used);
+      if(n>MP3_INPUT_BYTES-d->used)return false;d->used+=n;
     }
     if(d->used<4)return false;
     mp3dec_frame_info_t info{};
