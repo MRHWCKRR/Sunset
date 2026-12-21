@@ -1,4 +1,4 @@
 #pragma once
 
 // Increment this once per release. The home screen and boot log use it.
-#define SUNSET_VERSION "0.3.5"
+#define SUNSET_VERSION "0.4.0"

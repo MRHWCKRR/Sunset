@@ -317,8 +317,7 @@ static void drawSettings(){
       label(shortName(String(b.status),32),107,82,MUTED);
       button(107,109,201,32,"Manage headphones");
       button(107,153,201,32,String("Video delay: ")+String(videoAudioDelay())+" ms");
-      label("Adjust for headphone latency",107,193,MUTED);
-      label("Wi-Fi pauses during Bluetooth",107,212,MUTED);break;
+      button(107,193,201,32,String("Audio route: ")+audioRouteLabel());break;
     case SettingsTab::Storage:
       label(sdReady?"SD card mounted":"SD card not mounted",107,58,sdReady?ACCENT:MUTED);
       if(sdReady)label(String("SD clock: ")+String(sdClockHz/1000000)+" MHz",107,81,MUTED);
@@ -462,16 +461,16 @@ static void drawWifiExplorer(){
   lastExtDraw=millis();lastExtScan=scan;lastExtEnabled=v.enabled;lastExtConnected=v.connected;lastExtSynced=v.synced;lastExtCap=available;
 }
 static void drawBluetooth(){
-  auto v=bluetoothView();header("Bluetooth");
+  auto v=bluetoothView();header(audioUsesLink()?"Bluetooth - Link":"Bluetooth");
   center(shortName(String(v.status),46),160,56,ACCENT);
   if(v.connected){
-    center("Bluetooth Classic audio",160,90,WHITE,1);
+    center(audioUsesLink()?"Audio on Sunset Link":"Bluetooth Classic audio",160,90,WHITE,1);
     button(13,110,294,33,"Play test tone");
     button(13,150,294,33,"Disconnect");
-    button(13,190,294,33,"Turn off (restart)");
+    button(13,190,294,33,audioUsesLink()?"Restart helper audio":"Turn off (restart)");
   }else{
     button(13,68,142,27,v.scanning?"Scanning...":"Scan");
-    button(161,68,146,27,"Off (restart)");
+    button(161,68,146,27,audioUsesLink()?"Restart helper":"Off (restart)");
     if(v.count==0)center(v.scanning?"Put headphones in pairing mode":"Tap Scan to find headphones",160,131,MUTED);
     for(uint8_t row=0;row<4;++row){
       HeadphoneDevice d;if(!bluetoothDevice(btPage*4+row,d))break;
@@ -710,7 +709,7 @@ static void onTap(int x,int y) {
         else if(y>=169&&y<198){if(w.enabled){if(w.count==0&&w.state!=WifiState::Connected)wifiScan();changeScreen(Screen::WifiNetworks);return;}}
         else if(y>=204&&y<231&&w.remembered)wifiForget();break;
       case SettingsTab::Bluetooth:
-        if(y>=109&&y<141){changeScreen(Screen::Bluetooth);return;}else if(y>=153&&y<185)cycleVideoAudioDelay();break;
+        if(y>=109&&y<141){changeScreen(Screen::Bluetooth);return;}else if(y>=153&&y<185)cycleVideoAudioDelay();else if(y>=193&&y<225){audioCycleRoute();musicActive=false;}break;
       case SettingsTab::Storage:
         if(y>=107&&y<140){bluetoothCloseAudio();musicActive=false;sdFastMode=!sdFastMode;cardChecked=true;mountCard();}
         else if(y>=154&&y<187){bluetoothCloseAudio();musicActive=false;cardChecked=true;mountCard();}break;
@@ -785,9 +784,9 @@ static void onTap(int x,int y) {
     if(v.connected){
       if(y>=110&&y<143)bluetoothTestTone();
       else if(y>=150&&y<183)bluetoothDisconnect();
-      else if(y>=190&&y<223)ESP.restart();
+      else if(y>=190&&y<223)audioRestartBluetooth();
     }else{
-      if(y>=68&&y<95){if(x<156){btPage=0;bluetoothScan();}else ESP.restart();}
+      if(y>=68&&y<95){if(x<156){btPage=0;bluetoothScan();}else audioRestartBluetooth();}
       else if(y>=99&&y<207)bluetoothConnect(btPage*4+(y-99)/27);
       else if(y>=211){if(x<90&&btPage>0)--btPage;else if(x>230&&(btPage+1)*4<v.count)++btPage;}
     }
@@ -834,7 +833,7 @@ void loop() {
     else musicActive=false;
   }
   if(copying){tickCopy();if(digitalRead(0)==LOW&&copying){finishCopy(false,"Copy cancelled");bootDown=true;}}
-  wifiSetPaused(screen==Screen::Player||screen==Screen::Bluetooth||screen==Screen::Audio||bluetoothView().enabled);
+  wifiSetPaused(screen==Screen::Player||screen==Screen::Bluetooth||screen==Screen::Audio||audioLocalBluetoothEnabled());
   wifiTick();
   linkSetActivity(screen==Screen::Player?LinkActivity::Video:(screen==Screen::Audio||musicActive)?LinkActivity::Audio:LinkActivity::Idle);
   linkTick();

@@ -358,7 +358,7 @@ bool openVideo(const String &path,IndexProgress progress) {
   file=SD.open(path);
   if(!file||file.isDirectory()||!file.size()||file.size()>UINT32_MAX){fail("Cannot open video");return false;}
   videoBytes=uint32_t(file.size());
-  memoryLimited=bluetoothView().enabled;
+  memoryLimited=audioLocalBluetoothEnabled();
   if(!memoryLimited&&!ensureFrameCapacity(FRAME_MAX)){memoryLimited=true;frameMemoryFailed=false;}
   prefetchDisabled=memoryLimited;
   indexedVideo=openIndex(stem+".idx");
@@ -464,7 +464,7 @@ bool seekVideo(uint32_t target,bool resume) {
   lastLen=len;frameCount=target+1;
   if(!redrawVideo()){fail("JPEG decode failed");return false;}
   if(!videoAudio&&bluetoothView().connected&&audioSidecar.length()&&SD.exists(audioSidecar)){
-    memoryLimited=true;releaseVideoStrips();drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;free(readWindow);readWindow=nullptr;windowLen=0;
+    memoryLimited=audioLocalBluetoothEnabled();if(memoryLimited)releaseVideoStrips();drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;free(readWindow);readWindow=nullptr;windowLen=0;
     videoAudio=bluetoothOpenAudio(audioSidecar,true,true);prefetchDisabled=memoryLimited||videoAudio;
   }
   if(videoAudio){audioLastFrame=audioStartFrame=target;if(!bluetoothSeekAudio(uint64_t(target)*1000/videoFps,resume)){bluetoothCloseAudio();videoAudio=false;}}

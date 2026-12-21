@@ -1,4 +1,4 @@
-#include "audio.hpp"
+#include "local_audio.hpp"
 #include "mp3_stream.hpp"
 #include <atomic>
 namespace { std::atomic<uint32_t> volumePercent{25}; }
@@ -188,21 +188,21 @@ static void beginScan(){
 bool scanWhenReady=false;
 }
 
-BluetoothView bluetoothView(){
+BluetoothView localBluetoothView(){
   BluetoothView v{};
   portENTER_CRITICAL(&mux);
   v.enabled=enabled;v.ready=ready;v.scanning=scanning;v.connecting=connecting;v.connected=connected;v.streaming=streaming;
   v.audioPlaying=audioPlaying;v.audioPaused=audioPaused;v.count=count;memcpy(v.status,status,sizeof(status));
   portEXIT_CRITICAL(&mux);return v;
 }
-bool bluetoothDevice(uint8_t i,HeadphoneDevice &out){
+bool localBluetoothDevice(uint8_t i,HeadphoneDevice &out){
   portENTER_CRITICAL(&mux);bool ok=i<count;if(ok)out=devices[i];portEXIT_CRITICAL(&mux);return ok;
 }
-void bluetoothScan(){
+void localBluetoothScan(){
   if(!initBluetooth())return;
-  if(!bluetoothView().ready)scanWhenReady=true;else beginScan();
+  if(!localBluetoothView().ready)scanWhenReady=true;else beginScan();
 }
-void bluetoothConnect(uint8_t index){
+void localBluetoothConnect(uint8_t index){
   portENTER_CRITICAL(&mux);
   if(index>=count||connected||connecting||pendingConnect||!ready){portEXIT_CRITICAL(&mux);return;}
   memcpy(selected,devices[index].address,6);pendingConnect=true;connecting=true;connectStarted=0;
@@ -210,20 +210,20 @@ void bluetoothConnect(uint8_t index){
   portEXIT_CRITICAL(&mux);
   if(cancel)esp_bt_gap_cancel_discovery();
 }
-void bluetoothDisconnect(){
-  bluetoothCloseAudio();
-  auto view=bluetoothView();
+void localBluetoothDisconnect(){
+  localBluetoothCloseAudio();
+  auto view=localBluetoothView();
   if(view.connected||view.connecting){
     portENTER_CRITICAL(&mux);pendingConnect=false;setStatus("Disconnecting...");portEXIT_CRITICAL(&mux);
     esp_a2d_source_disconnect(selected);
   }
 }
-void bluetoothTestTone(){
-  if(!bluetoothView().connected)return;
-  bluetoothCloseAudio();
+void localBluetoothTestTone(){
+  if(!localBluetoothView().connected)return;
+  localBluetoothCloseAudio();
   portENTER_CRITICAL(&mux);toneRemaining=SAMPLE_RATE*2;tonePhase=0;portEXIT_CRITICAL(&mux);
 }
-void bluetoothCloseAudio(){
+void localBluetoothCloseAudio(){
   portENTER_CRITICAL(&mux);
   audioPlaying=false;audioPaused=false;atEnd=false;head=tail=queued=0;playedBytes=0;completed=false;
   uint8_t *old=ring;ring=nullptr;ringCapacity=0;toneRemaining=0;
@@ -231,34 +231,10 @@ void bluetoothCloseAudio(){
   mp3Close();mp3Mode=false;if(audioFile)audioFile.close();
   free(old);
 }
-static uint32_t le32audio(const uint8_t *p){return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;}
-static uint16_t le16audio(const uint8_t *p){return uint16_t(p[0])|uint16_t(p[1])<<8;}
-static bool audioData(const String &path){
-  dataStart=0;dataSize=audioFile.size();
-  String ext=path;ext.toLowerCase();
-  if(ext.endsWith(".mp3")){mp3Mode=mp3Open(audioFile,dataSize);return mp3Mode;}
-  if(ext.endsWith(".wav")){
-    uint8_t h[16];if(audioFile.read(h,12)!=12||memcmp(h,"RIFF",4)||memcmp(h+8,"WAVE",4))return false;
-    bool fmt=false,found=false;uint32_t end=min(uint32_t(audioFile.size()),le32audio(h+4)>UINT32_MAX-8?UINT32_MAX:le32audio(h+4)+8);
-    for(uint32_t at=12;at<=end&&end-at>=8;){
-      if(!audioFile.seek(at)||audioFile.read(h,8)!=8)return false;
-      uint32_t n=le32audio(h+4),body=at+8;
-      if(n>end-body)return false;
-      if(!memcmp(h,"fmt ",4)){
-        if(n<16||audioFile.read(h,16)!=16)return false;
-        fmt=le16audio(h)==1&&le16audio(h+2)==2&&le32audio(h+4)==44100&&le16audio(h+12)==4&&le16audio(h+14)==16;
-      }else if(!memcmp(h,"data",4)){dataStart=body;dataSize=n;found=true;}
-      if(fmt&&found)break;
-      if(n==UINT32_MAX||n+(n&1)>end-body)break;
-      at=body+n+(n&1);
-    }
-    if(!fmt||!found)return false;
-  }else if(!ext.endsWith(".pcm"))return false;
-  return dataSize>=4&&dataSize%4==0&&audioFile.seek(dataStart);
-}
-bool bluetoothOpenAudio(const String &path,bool paused,bool lowMemory){
-  bluetoothCloseAudio();
-  if(!bluetoothView().connected||!sdReady)return false;
+#include "remote_audio_source.hpp"
+bool localBluetoothOpenAudio(const String &path,bool paused,bool lowMemory){
+  localBluetoothCloseAudio();
+  if(!localBluetoothView().connected||!sdReady)return false;
   audioFile=SD.open(path);
   if(!audioFile||audioFile.isDirectory()||audioFile.size()>UINT32_MAX||!audioData(path)){if(audioFile)audioFile.close();dataSize=0;return false;}
   uint8_t *p=nullptr;size_t capacity=0;
@@ -268,31 +244,31 @@ bool bluetoothOpenAudio(const String &path,bool paused,bool lowMemory){
     if(lowMemory&&ESP.getFreeHeap()<candidate+12288)continue;
     p=(uint8_t*)malloc(candidate);if(p){capacity=candidate;break;}
   }
-  if(!p){Serial.printf("Bluetooth: PCM ring allocation failed, heap %u\n",ESP.getFreeHeap());bluetoothCloseAudio();dataSize=0;return false;}
+  if(!p){Serial.printf("Bluetooth: PCM ring allocation failed, heap %u\n",ESP.getFreeHeap());localBluetoothCloseAudio();dataSize=0;return false;}
   Serial.printf("Bluetooth: PCM ring %u bytes, heap %u, largest %u\n",(unsigned)capacity,ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
   readBytes=0;
   portENTER_CRITICAL(&mux);ring=p;ringCapacity=capacity;audioPlaying=true;audioPaused=true;portEXIT_CRITICAL(&mux);
-  bluetoothTick();
-  bluetoothSetPaused(paused);
+  localBluetoothTick();
+  localBluetoothSetPaused(paused);
   return true;
 }
-void bluetoothSetPaused(bool paused){
+void localBluetoothSetPaused(bool paused){
   portENTER_CRITICAL(&mux);if(audioPlaying)audioPaused=paused;portEXIT_CRITICAL(&mux);
 }
-void bluetoothToggleAudio(){bluetoothSetPaused(!bluetoothView().audioPaused);}
-uint32_t bluetoothAudioPositionMs(){portENTER_CRITICAL(&mux);uint32_t n=playedBytes;portEXIT_CRITICAL(&mux);return uint64_t(n)*1000/PCM_BYTES_PER_SECOND;}
-uint32_t bluetoothAudioDurationMs(){return uint64_t(dataSize)*1000/PCM_BYTES_PER_SECOND;}
-bool bluetoothAudioEnded(){return completed;}
-bool bluetoothSeekAudio(uint32_t ms,bool resume){
+void localBluetoothToggleAudio(){localBluetoothSetPaused(!localBluetoothView().audioPaused);}
+uint32_t localBluetoothAudioPositionMs(){portENTER_CRITICAL(&mux);uint32_t n=playedBytes;portEXIT_CRITICAL(&mux);return uint64_t(n)*1000/PCM_BYTES_PER_SECOND;}
+uint32_t localBluetoothAudioDurationMs(){return uint64_t(dataSize)*1000/PCM_BYTES_PER_SECOND;}
+bool localBluetoothAudioEnded(){return completed;}
+bool localBluetoothSeekAudio(uint32_t ms,bool resume){
   if(!audioFile||!ring)return false;
   uint32_t at=min(uint64_t(dataSize-4),uint64_t(ms)*PCM_BYTES_PER_SECOND/1000)&~uint32_t(3);
-  bluetoothSetPaused(true);
-  if(!(mp3Mode?mp3Seek(at):audioFile.seek(dataStart+at))){bluetoothCloseAudio();return false;}
+  localBluetoothSetPaused(true);
+  if(!(mp3Mode?mp3Seek(at):audioFile.seek(dataStart+at))){localBluetoothCloseAudio();return false;}
   portENTER_CRITICAL(&mux);head=tail=queued=0;playedBytes=at;audioPlaying=true;portEXIT_CRITICAL(&mux);
-  readBytes=at;atEnd=false;completed=false;bluetoothTick();bluetoothSetPaused(!resume);return true;
+  readBytes=at;atEnd=false;completed=false;localBluetoothTick();localBluetoothSetPaused(!resume);return true;
 }
-void bluetoothTick(){
-  auto v=bluetoothView();
+void localBluetoothTick(){
+  auto v=localBluetoothView();
   if(scanWhenReady&&v.ready){scanWhenReady=false;beginScan();}
   bool doConnect=false;
   portENTER_CRITICAL(&mux);
@@ -310,7 +286,7 @@ void bluetoothTick(){
   }
   if(v.connected&&!v.streaming&&millis()-lastCheck>=1000){lastCheck=millis();esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);}
   if(audioFile){
-    if(!v.connected){bluetoothCloseAudio();return;}
+    if(!v.connected){localBluetoothCloseAudio();return;}
     if(!v.audioPlaying)return;
     uint8_t tmp[2048];
     // Fill the ring in a single tick; one 2 KiB read per video frame
@@ -335,19 +311,19 @@ void bluetoothTick(){
   }
 }
 #else
-BluetoothView bluetoothView(){BluetoothView v{};strcpy(v.status,"Classic Bluetooth unavailable");return v;}
-bool bluetoothDevice(uint8_t,HeadphoneDevice &){return false;}
-void bluetoothScan(){}
-void bluetoothConnect(uint8_t){}
-void bluetoothDisconnect(){}
-void bluetoothTestTone(){}
-void bluetoothTick(){}
-bool bluetoothOpenAudio(const String &,bool,bool){return false;}
-void bluetoothSetPaused(bool){}
-uint32_t bluetoothAudioPositionMs(){return 0;}
-uint32_t bluetoothAudioDurationMs(){return 0;}
-bool bluetoothAudioEnded(){return false;}
-bool bluetoothSeekAudio(uint32_t,bool){return false;}
-void bluetoothCloseAudio(){}
-void bluetoothToggleAudio(){}
+BluetoothView localBluetoothView(){BluetoothView v{};strcpy(v.status,"Classic Bluetooth unavailable");return v;}
+bool localBluetoothDevice(uint8_t,HeadphoneDevice &){return false;}
+void localBluetoothScan(){}
+void localBluetoothConnect(uint8_t){}
+void localBluetoothDisconnect(){}
+void localBluetoothTestTone(){}
+void localBluetoothTick(){}
+bool localBluetoothOpenAudio(const String &,bool,bool){return false;}
+void localBluetoothSetPaused(bool){}
+uint32_t localBluetoothAudioPositionMs(){return 0;}
+uint32_t localBluetoothAudioDurationMs(){return 0;}
+bool localBluetoothAudioEnded(){return false;}
+bool localBluetoothSeekAudio(uint32_t,bool){return false;}
+void localBluetoothCloseAudio(){}
+void localBluetoothToggleAudio(){}
 #endif

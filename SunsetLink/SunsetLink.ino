@@ -2,6 +2,8 @@
 #include <HardwareSerial.h>
 #include <WiFi.h>
 #include "link_protocol.hpp"
+#include "link_audio_protocol.hpp"
+#include "peer_audio.hpp"
 
 using namespace SunsetWire;
 HardwareSerial wire(2);
@@ -36,6 +38,7 @@ void updateScan(){
 }
 void startScan(){
   if(scanState==SCAN_BUSY)return;
+  if(bluetoothView().enabled){scanState=SCAN_ERROR;return;}
   scanCount=0;scanState=SCAN_ERROR;
   WiFi.persistent(false);WiFi.setAutoReconnect(false);
   if(!WiFi.mode(WIFI_STA))return;
@@ -59,12 +62,13 @@ void replyScan(uint32_t seq,uint8_t offset){
 }
 void setup(){
   Serial.begin(115200);
-  wire.setRxBufferSize(2048);
+  wire.setRxBufferSize(8192);
+  wire.setTxBufferSize(2048);
   wire.begin(BAUD,SERIAL_8N1,16,17);
-  Serial.println("Sunset Link v2: Wi-Fi expansion, UART2 RX16 TX17");
+  Serial.println("Sunset Link v2: Wi-Fi + audio expansion, UART2 RX16 TX17");
 }
 void loop(){
-  updateScan();
+  updateScan();bluetoothTick();
   while(wire.available()){
     if(!parser.push(uint8_t(wire.read())))continue;
     auto &p=parser.packet;
@@ -73,9 +77,11 @@ void loop(){
       if(!synced||activity!=p.payload[1])
         Serial.printf("Sunset Link: synced, CYD activity=%u (0 idle, 1 video, 2 audio)\n",p.payload[1]);
       activity=p.payload[1];lastSync=millis();synced=true;
-      uint8_t reply[7]={PROTOCOL_VERSION,activity,uint8_t(CAP_DIAGNOSTICS|CAP_WIFI_SCAN)};
+      uint8_t reply[7]={PROTOCOL_VERSION,activity,uint8_t(CAP_DIAGNOSTICS|CAP_WIFI_SCAN|LinkAudio::CAP)};
       put32(reply+3,ESP.getFreeHeap());
       send(wire,STATE_SYNC_ACK,p.seq,reply,sizeof(reply));
+    }else if(synced&&(p.type==LinkAudio::CMD||p.type==LinkAudio::DATA||p.type==LinkAudio::POLL)){
+      lastSync=millis();if(p.type==LinkAudio::CMD&&p.len&&p.payload[0]==LinkAudio::SCAN){stopRadio();scanState=SCAN_ERROR;}peerAudioPacket(wire,p);
     }else if(synced&&p.type==WIFI_START&&p.len==0){
       lastSync=millis();startScan();replyScan(p.seq,0);
     }else if(synced&&p.type==WIFI_POLL&&p.len==1){
@@ -89,7 +95,7 @@ void loop(){
     }
   }
   if(synced&&millis()-lastSync>4000){
-    synced=false;activity=0;scanState=SCAN_ERROR;scanCount=0;stopRadio();
+    synced=false;activity=0;scanState=SCAN_ERROR;scanCount=0;stopRadio();peerAudioLost();
     Serial.println("Sunset Link: CYD unavailable; helper idle");
   }
   if(millis()-lastReport>=5000){

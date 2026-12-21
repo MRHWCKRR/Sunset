@@ -1,4 +1,5 @@
 #include "mp3_stream.hpp"
+#include "sunset_link.hpp"
 #include <new>
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_ONLY_MP3
@@ -77,7 +78,7 @@ bool mp3Open(File &source,uint32_t &bytes){
   while(frame(true)){
     if(UINT32_MAX-d->rendered<d->outputEnd){mp3Close();return false;}
     d->rendered+=d->outputEnd;
-    if(d->frameNumber%64==0)delay(1);
+    if(d->frameNumber%64==0){linkTick();delay(1);}
   }
   d->total=d->rendered;bytes=d->total;
   if(!bytes||!d->indexCount||!reset(d->index[0].offset,0)){mp3Close();return false;}

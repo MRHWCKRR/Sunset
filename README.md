@@ -1,21 +1,54 @@
+## Sunset 0.4.0 â€” optional Link audio (experimental)
+
+The CYD remains the player, SD-card host and screen driver. The optional
+DevKit can act as a Bluetooth Classic A2DP audio accessory. Flash both
+CYDMediaOS and SunsetLink for this release; keep the existing UART2 wiring.
+Use ESP32 Dev Module and Huge APP (3 MB, no OTA) for both sketches.
+
+1. Enable Sunset Link and confirm it is synced.
+2. In Settings > Bluetooth, cycle Audio route to Sunset Link.
+   CYD is the default; Auto prefers a compatible helper when the CYD's own
+   Bluetooth has not already been initialized. Restart the CYD after changing
+   from local Bluetooth to reclaim its Bluetooth stack allocations.
+3. Open Manage headphones, scan, and pair the headphones with Sunset Link.
+   Play the test tone. Try a silent video and then one with a matching .pcm
+   sidecar, and test pause, seek, and disconnecting the helper.
+4. For standalone use select CYD, or Auto and disable Link. The CYD does not
+   need the helper to boot, play videos, or use local Bluetooth. On loss of
+   the helper during a video the player falls back to silent playback; pair
+   locally for headphone audio. Headphones do not migrate automatically.
+
+The link carries independent 22.05 kHz stereo IMA ADPCM blocks (about 22 KB/s
+plus framing), decoded on the DevKit and expanded to 44.1 kHz stereo PCM.
+The helper targets a 48 KiB PCM ring with 32/24 KiB fallbacks; the CYD uses a
+3.75 KiB sender scratch buffer, plus UART buffers. SD reads and native MP3
+decoding stay on the CYD. The helper owns the Bluetooth controller, SBC
+encoding, and its PCM playback queue. No changes to existing media files or
+the converter are required. Audio quality is intentionally reduced compared
+with local playback. Throughput and A/V synchronization require hardware tests.
+
+Helper Wi-Fi scans are unavailable while its Bluetooth stack is initialized;
+tap Restart helper in Bluetooth settings before using the helper Wi-Fi scanner.
+The CYD's local Wi-Fi and other features remain independent.
+
 # Sunset - CYD Media OS 0.3.5
 
-An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320Ã—480 panel (480Ã—320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
+An experimental touchscreen media firmware for the **4.0-inch ESP32-32E E32R40T**, ST7796S 320Ãƒâ€”480 panel (480Ãƒâ€”320 landscape), classic ESP32, 4 MB flash, no PSRAM, resistive XPT2046 touch. This edition defaults to the actual 4-inch board. The old 2.8-inch targets remain optional and are not suitable for the 4-inch board.
 
-**Build status:** The owner confirmed v0.1.4 display/touch, v0.1.5 SD mounting, and v0.1.6 video/overlay playback work on their 4-inch board. v0.1.7 real-time playback is also confirmed working by the owner. v0.1.8 selectable playback sizes and 40 MHz video SPI were confirmed working. The owner measured 7.1 FPS Fit, 9.8 FPS Native, and 9.6 FPS Compact at 40 MHz with a 24 FPS source. v0.1.9 is hardware-confirmed: about 11.2 FPS Native with 18 ms SD read and 69 ms JPEG decode plus LCD transfer. v0.1.10 DMA and Native+ are hardware-confirmed: ~13.6 FPS Native+ with ~22 ms SD read plus ~50 ms decode/LCD. v0.1.11 overlaps SD reads with rendering, but the owner measured ~13 FPS with ~75â€“80 ms parallel reads. v0.1.12 reaches about 16.4 FPS on Native+ at 40 MHz, with ~10 ms read and ~50 ms decode/LCD. v0.1.13 adds an opt-in 80 MHz LCD clock; 40 MHz remains the default. v0.1.14 fixes timeline flicker confirmed by the owner; Parallel at 80 MHz reaches ~18.1â€“18.5 FPS, spending ~48 ms in CPU/other work and ~1 ms waiting for DMA. v0.1.15 adds experimental JPEGDEC RGB565 decoding with Turbo and Turbo+ modes. v0.1.15 was confirmed at 24.2 FPS using Turbo+, 40 MHz LCD and 20 MHz SD. v0.1.16 confirms aspect-preserving portrait playback at 270x480, around 11 FPS (80 MHz LCD, 20 MHz SD). v0.1.17 Boost reached 13.0-13.3 FPS at maximum screen size; the smaller source showed a renderer fallback and around 8.6 FPS. v0.2.0 simplifies the modes and introduces experimental Bluetooth audio. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and timing verification on the device.
+**Build status:** The owner confirmed v0.1.4 display/touch, v0.1.5 SD mounting, and v0.1.6 video/overlay playback work on their 4-inch board. v0.1.7 real-time playback is also confirmed working by the owner. v0.1.8 selectable playback sizes and 40 MHz video SPI were confirmed working. The owner measured 7.1 FPS Fit, 9.8 FPS Native, and 9.6 FPS Compact at 40 MHz with a 24 FPS source. v0.1.9 is hardware-confirmed: about 11.2 FPS Native with 18 ms SD read and 69 ms JPEG decode plus LCD transfer. v0.1.10 DMA and Native+ are hardware-confirmed: ~13.6 FPS Native+ with ~22 ms SD read plus ~50 ms decode/LCD. v0.1.11 overlaps SD reads with rendering, but the owner measured ~13 FPS with ~75Ã¢â‚¬â€œ80 ms parallel reads. v0.1.12 reaches about 16.4 FPS on Native+ at 40 MHz, with ~10 ms read and ~50 ms decode/LCD. v0.1.13 adds an opt-in 80 MHz LCD clock; 40 MHz remains the default. v0.1.14 fixes timeline flicker confirmed by the owner; Parallel at 80 MHz reaches ~18.1Ã¢â‚¬â€œ18.5 FPS, spending ~48 ms in CPU/other work and ~1 ms waiting for DMA. v0.1.15 adds experimental JPEGDEC RGB565 decoding with Turbo and Turbo+ modes. v0.1.15 was confirmed at 24.2 FPS using Turbo+, 40 MHz LCD and 20 MHz SD. v0.1.16 confirms aspect-preserving portrait playback at 270x480, around 11 FPS (80 MHz LCD, 20 MHz SD). v0.1.17 Boost reached 13.0-13.3 FPS at maximum screen size; the smaller source showed a renderer fallback and around 8.6 FPS. v0.2.0 simplifies the modes and introduces experimental Bluetooth audio. The local ESP32 compiler cannot start because of an illegal system DLL relocation, so the new firmware still requires compilation and timing verification on the device.
 
-## Sunset 0.3.5 � Bluetooth video memory fix
+## Sunset 0.3.5 — Bluetooth video memory fix
 
 With Bluetooth enabled, the player now sizes its JPEG buffer to the largest indexed frame (legacy videos grow the buffer as needed), skips the extra SD cache and prefetch buffer, and uses the lower-memory JPEG renderer. The PCM ring selects 24, 16, 12 or 8 KiB depending on available heap. Normal silent playback without Bluetooth preserves the previous fast renderer and allocations. The serial log prints buffer sizes, free heap and largest allocation. Large JPEGs can still exceed available RAM; use a smaller video or lower JPEG quality if so. A missing PCM sidecar still means silent video. The ZIP includes a three-second sample.audio.pcm test tone for sample.mjpeg; copy all four sample files to /videos. If using the original SD files, copy test-tone.pcm from /audio to /videos/sample.audio.pcm (same duration). The new memory profile needs hardware verification.
 
-## Sunset 0.3.4 � Arduino compatibility fix
+## Sunset 0.3.4 — Arduino compatibility fix
 
 Renamed the MP3 input buffer constant to avoid the Arduino GPIO INPUT macro. All 0.3.3 functionality is unchanged. The reported compile errors were cascading from that macro collision.
 
-## Sunset 0.3.3 � combined 0.3.1�0.3.3 development release
+## Sunset 0.3.3 — combined 0.3.1–0.3.3 development release
 
 - **0.3.1 Music:** dedicated Music browser, native experimental MP3 (mono/stereo, resampled to 44.1 kHz), uncompressed 44.1 kHz 16-bit stereo WAV/PCM, previous/next, pause/resume, stop, drag seeking, shuffle, repeat-current, background playback, and volume. Copy songs to `/music` or browse any folder in Files. Tap Music > Now playing to reopen the player; a playing track is also accessible via the home footer. Optional artwork: place a small baseline JPEG (e.g. 96x96, <=16 KiB) beside the track with the same basename and .jpg extension. Embedded ID3 artwork is not extracted on the device.
-- **0.3.2 Video sound:** convert a video with the updated Windows converter (Bluetooth audio checked) or tools/convert.py --audio. Copy .mjpeg, .idx, .fps, and .audio.pcm alongside each other into /videos. Connect headphones before opening the video. Video follows PCM consumed by the Bluetooth callback, with frame skipping, synchronized pause/seek, fallback to silent video on disconnect or unavailable audio. Actual headphone buffering varies; Settings > Bluetooth > Video delay cycles 0�400 ms in 50 ms increments. Video audio is experimental: the classic ESP32 has limited heap and both JPEG decoding and SD bandwidth compete with audio. Prefetch is disabled for audio videos; silent playback modes remain unchanged. A connected headphone alone does not create sound for old videos with no sidecar.
+- **0.3.2 Video sound:** convert a video with the updated Windows converter (Bluetooth audio checked) or tools/convert.py --audio. Copy .mjpeg, .idx, .fps, and .audio.pcm alongside each other into /videos. Connect headphones before opening the video. Video follows PCM consumed by the Bluetooth callback, with frame skipping, synchronized pause/seek, fallback to silent video on disconnect or unavailable audio. Actual headphone buffering varies; Settings > Bluetooth > Video delay cycles 0–400 ms in 50 ms increments. Video audio is experimental: the classic ESP32 has limited heap and both JPEG decoding and SD bandwidth compete with audio. Prefetch is disabled for audio videos; silent playback modes remain unchanged. A connected headphone alone does not create sound for old videos with no sidecar.
 - **0.3.3 Files:** tap Manage in Files, then select an item to open, rename, copy, move, or delete it. Create folders using New folder. Copy/Move saves a clipboard; navigate into the destination and tap Paste. Copy individual files is cancellable and checks destination length. Directory rename/move and empty-folder deletion are supported; recursive copying/deletion is intentionally not supported. Existing destination files are never overwritten. Delete requires confirmation. Operations affect individual files only: keep all four video files together when moving or renaming manually. Stop music before changing files.
 
 **Update:** flash only CYDMediaOS.ino using the same ESP32 Dev Module, Huge APP settings and existing libraries (LovyanGFX, JPEGDEC) as 0.3.0. The optional DevKit is unchanged. The minimp3 decoder is bundled under its CC0 public-domain dedication; no additional Arduino Library Manager dependency is required. Older SD media remain supported. For a reliable fallback, use the Windows converter Music only option or tools/convert_music.py to convert MP3, FLAC, AAC or other audio to WAV.
@@ -92,7 +125,7 @@ Touch launcher, real-time silent MJPEG player with overlay controls, timeline se
 2. Install **LovyanGFX** and **JPEGDEC by Larry Bank** using Arduino Library Manager (JPEGDEC API checked against version 1.8.5). Install offered dependencies if prompted. If you want to build without JPEGDEC, set CYD_JPEGDEC to 0 in board.hpp; this removes the Turbo modes.
 3. Open `CYDMediaOS/CYDMediaOS.ino`. The `.cpp` and `.hpp` files must remain in the same folder.
 4. Select **ESP32 Dev Module**, 4MB flash, PSRAM disabled, Huge APP (3MB No OTA/1MB SPIFFS) partition scheme. Start at upload speed 115200.
-5. Leave `CYD_40` set to `1` in `board.hpp` for your 4-inch board. This uses ST7796S, native 480Ã—320 landscape, backlight GPIO27 and shared LCD/touch SPI. No manual display rotation changes are needed. If colors are reversed or swapped, try changing `CYD_PANEL_INVERT` or `CYD_PANEL_RGB_ORDER` respectively.
+5. Leave `CYD_40` set to `1` in `board.hpp` for your 4-inch board. This uses ST7796S, native 480Ãƒâ€”320 landscape, backlight GPIO27 and shared LCD/touch SPI. No manual display rotation changes are needed. If colors are reversed or swapped, try changing `CYD_PANEL_INVERT` or `CYD_PANEL_RGB_ORDER` respectively.
 6. Connect a USB-A to USB-C **data** cable, select the COM port, and upload. Do not attach external modules during initial testing. If connection fails, hold BOOT while upload starts, then release; RESET to reboot if necessary.
 
 Alternatively, install PlatformIO and run `pio run -e st7796_40` from this folder; use `pio run -e st7796_40 -t upload` to flash. These environments are configuration targets, not independently verified builds.
@@ -129,7 +162,7 @@ On your computer install Python 3.9+ and FFmpeg. Run this from the project folde
 python tools/convert.py "C:\Videos\movie.mp4" "C:\Videos\movie.mjpeg"
 ```
 
-The converter scales and letterboxes videos to 320Ã—240 to keep decoding costs low, encodes silent MJPEG, and writes `.fps` and `.idx` sidecars. The firmware scales the image to fit the larger 480Ã—320 screen, preserving aspect ratio. Copy **all three** files to the card's `videos` folder. An absent `.fps` file defaults to 15 FPS. Use `--fps 24` to experiment with a higher rate; if the board can't keep up, convert at 15. Use `--quality 12` to reduce frame size (higher number means lower quality). Direct MP4 files are not supported. You can select subfolders or files from the Videos or Files app.
+The converter scales and letterboxes videos to 320Ãƒâ€”240 to keep decoding costs low, encodes silent MJPEG, and writes `.fps` and `.idx` sidecars. The firmware scales the image to fit the larger 480Ãƒâ€”320 screen, preserving aspect ratio. Copy **all three** files to the card's `videos` folder. An absent `.fps` file defaults to 15 FPS. Use `--fps 24` to experiment with a higher rate; if the board can't keep up, convert at 15. Use `--quality 12` to reduce frame size (higher number means lower quality). Direct MP4 files are not supported. You can select subfolders or files from the Videos or Files app.
 
 While watching, tap the video to show the controls without pausing it. Tap the video again to hide the controls; they also disappear after 4.5 seconds of inactivity while playing. Use the back arrow at the top, play/pause and previous/next at the bottom. Previous/next wraps through videos in the current folder. Drag the position dot or tap the timeline; the preview displays the selected time (hours for hour-long videos). Playback temporarily pauses during a drag and resumes on release only if it was playing.
 

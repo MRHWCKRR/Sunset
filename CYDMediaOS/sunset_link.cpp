@@ -1,5 +1,7 @@
 #include "sunset_link.hpp"
 #include "link_protocol.hpp"
+#include "link_audio_protocol.hpp"
+#include "remote_audio.hpp"
 #include <HardwareSerial.h>
 
 namespace {
@@ -44,7 +46,8 @@ void start(){
 #if CYD_40
   if(view.enabled)return;
   view=LinkView{};
-  wire.setRxBufferSize(512);
+  wire.setRxBufferSize(2048);
+  wire.setTxBufferSize(8192);
   wire.begin(BAUD,SERIAL_8N1,32,25);
   parser.reset();parser.errors=0;view.enabled=true;waiting=false;
   needSync=true;probeLegacy=false;lastReply=0;lastSend=millis()-1000;
@@ -67,7 +70,7 @@ void linkInit(){
 void linkSetEnabled(bool enabled){
 #if CYD_40
   if(enabled==view.enabled)return;
-  if(enabled)start();else stop();
+  if(enabled)start();else {if(linkCanAudio())remoteCommand(LinkAudio::DISCONNECT);stop();}
   prefs.putBool("linkEnabled",view.enabled);
 #endif
 }
@@ -75,11 +78,14 @@ void linkSetActivity(LinkActivity next){
   if(activity!=next){activity=next;needSync=true;}
 }
 LinkView linkView(){return view;}
+bool linkCanAudio(){return view.synced&&(view.capabilities&LinkAudio::CAP);}
+bool linkAudioWritable(uint16_t len){return linkCanAudio()&&wire.availableForWrite()>=len+15;}
+bool linkAudioSend(uint8_t type,const uint8_t *data,uint16_t len){return linkCanAudio()&&send(wire,type,++seq,data,len);}
 bool linkCanScan(){return view.synced&&(view.capabilities&CAP_WIFI_SCAN);}
 LinkScanView linkScanView(){return scan;}
 bool linkNetwork(uint8_t i,LinkNetwork &out){if(i>=scan.count)return false;out=networks[i];return true;}
 bool linkScanStart(){
-  if(!linkCanScan()||view.testing||scan.status==ScanStatus::Scanning)return false;
+  if(remoteActive()||!linkCanScan()||view.testing||scan.status==ScanStatus::Scanning)return false;
   scan={ScanStatus::Scanning,0,0};scanStartPending=true;scanStarted=millis();return true;
 }
 void linkScanCancel(){
@@ -88,7 +94,7 @@ void linkScanCancel(){
   if(waiting&&(pendingType==WIFI_START||pendingType==WIFI_POLL)){waiting=false;needSync=true;}
 }
 void linkTest(){
-  if(!view.enabled||!view.synced||view.testing||scan.status==ScanStatus::Scanning)return;
+  if(remoteActive()||!view.enabled||!view.synced||view.testing||scan.status==ScanStatus::Scanning)return;
   view.testing=true;view.verifiedBytes=0;view.rate=0;view.errors=0;
   parser.errors=0;testStart=0;waiting=false;
 }
@@ -101,9 +107,10 @@ void linkTick(){
   uint32_t now=millis();
   if(view.testing&&!waiting){testStart=now;transmit(DATA);}
   // Bound receive processing so the optional peer cannot monopolize the UI.
-  for(int budget=128;budget>0&&wire.available();--budget){
+  for(int budget=1024;budget>0&&wire.available();--budget){
     if(!parser.push(uint8_t(wire.read())))continue;
     auto &p=parser.packet;
+    if(p.type==LinkAudio::STATUS&&linkCanAudio()){remotePacket(p);continue;}
     if(!waiting||p.seq!=pending)continue;
     if(pendingType==STATE_SYNC&&p.type==STATE_SYNC_ACK&&p.len==7&&
        p.payload[0]==PROTOCOL_VERSION&&p.payload[1]==pendingActivity){
