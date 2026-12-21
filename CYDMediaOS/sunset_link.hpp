@@ -13,3 +13,12 @@ void linkTick();
 void linkTest();
 void linkCancelTest();
 LinkView linkView();
+
+struct LinkNetwork { char ssid[33]; int8_t rssi; uint8_t channel; bool secured; };
+enum class ScanStatus : uint8_t { Idle, Scanning, Ready, Failed };
+struct LinkScanView { ScanStatus status; uint8_t count,total; };
+bool linkCanScan();
+bool linkScanStart();
+void linkScanCancel();
+LinkScanView linkScanView();
+bool linkNetwork(uint8_t i,LinkNetwork &out);

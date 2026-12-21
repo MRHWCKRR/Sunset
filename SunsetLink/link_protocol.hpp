@@ -7,9 +7,11 @@
 namespace SunsetWire {
 constexpr uint32_t BAUD=921600;
 constexpr uint16_t MAX_PAYLOAD=512;
-enum : uint8_t { PING=1, PONG=2, DATA=3, ACK=4, STATE_SYNC=5, STATE_SYNC_ACK=6 };
+enum : uint8_t { PING=1, PONG=2, DATA=3, ACK=4, STATE_SYNC=5, STATE_SYNC_ACK=6, WIFI_START=7, WIFI_POLL=8, WIFI_RESULT=9 };
 constexpr uint8_t PROTOCOL_VERSION=2;
-constexpr uint8_t CAP_DIAGNOSTICS=1;
+constexpr uint8_t CAP_DIAGNOSTICS=1, CAP_WIFI_SCAN=2;
+constexpr uint8_t WIFI_LIMIT=24, WIFI_BATCH=4, WIFI_RECORD=35;
+enum : uint8_t { SCAN_BUSY=0, SCAN_READY=1, SCAN_ERROR=2 };
 static inline uint32_t get32(const uint8_t *p){
   return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;
 }

@@ -13,6 +13,8 @@ uint8_t pendingType=0,pendingActivity=0;
 uint32_t seq=0,pending=0,lastSend=0,lastReply=0,testStart=0;
 constexpr uint32_t TEST_BYTES=32768;
 uint8_t testData[MAX_PAYLOAD];
+LinkScanView scan{}; LinkNetwork networks[WIFI_LIMIT];
+bool scanStartPending=false; uint32_t scanStarted=0;
 
 void transmit(uint8_t type){
   pending=++seq;pendingType=type;
@@ -24,16 +26,18 @@ void transmit(uint8_t type){
     pendingActivity=uint8_t(activity);
     uint8_t payload[]={PROTOCOL_VERSION,pendingActivity};
     sent=send(wire,STATE_SYNC,pending,payload,sizeof(payload));
-  }else sent=send(wire,PING,pending);
+  }else if(type==WIFI_START){sent=send(wire,type,pending);}
+  else if(type==WIFI_POLL){uint8_t offset=scan.count;sent=send(wire,type,pending,&offset,1);}
+  else sent=send(wire,PING,pending);
   lastSend=millis();waiting=sent;
-  if(!sent){++parser.errors;if(view.testing){view.testing=false;view.rate=0;}}
+  if(!sent){++parser.errors;if(view.testing){view.testing=false;view.rate=0;}if(type==WIFI_START||type==WIFI_POLL)scan.status=ScanStatus::Failed;}
 }
 
 void setConnection(bool connected,bool synced){
   if(view.connected!=connected||view.synced!=synced)
     Serial.printf("Sunset Link: %s; CYD services remain local\n",synced?"synced":connected?"peer needs firmware update":"offline");
   view.connected=connected;view.synced=synced;
-  if(!synced)view.capabilities=0;
+  if(!synced){view.capabilities=0;if(scan.status==ScanStatus::Scanning)scan={ScanStatus::Failed,0,0};else if(scan.status==ScanStatus::Ready)scan={ScanStatus::Idle,0,0};}
 }
 
 void start(){
@@ -50,7 +54,7 @@ void start(){
 void stop(){
   if(!view.enabled)return;
   wire.end();pinMode(25,INPUT);pinMode(32,INPUT);
-  view=LinkView{};waiting=false;parser.reset();
+  view=LinkView{};waiting=false;parser.reset();scan=LinkScanView{};scanStartPending=false;
   Serial.println("Sunset Link: disabled, standalone");
 }
 }
@@ -71,8 +75,20 @@ void linkSetActivity(LinkActivity next){
   if(activity!=next){activity=next;needSync=true;}
 }
 LinkView linkView(){return view;}
+bool linkCanScan(){return view.synced&&(view.capabilities&CAP_WIFI_SCAN);}
+LinkScanView linkScanView(){return scan;}
+bool linkNetwork(uint8_t i,LinkNetwork &out){if(i>=scan.count)return false;out=networks[i];return true;}
+bool linkScanStart(){
+  if(!linkCanScan()||view.testing||scan.status==ScanStatus::Scanning)return false;
+  scan={ScanStatus::Scanning,0,0};scanStartPending=true;scanStarted=millis();return true;
+}
+void linkScanCancel(){
+  if(scan.status==ScanStatus::Scanning)scan={ScanStatus::Idle,0,0};
+  scanStartPending=false;
+  if(waiting&&(pendingType==WIFI_START||pendingType==WIFI_POLL)){waiting=false;needSync=true;}
+}
 void linkTest(){
-  if(!view.enabled||!view.synced||view.testing)return;
+  if(!view.enabled||!view.synced||view.testing||scan.status==ScanStatus::Scanning)return;
   view.testing=true;view.verifiedBytes=0;view.rate=0;view.errors=0;
   parser.errors=0;testStart=0;waiting=false;
 }
@@ -99,6 +115,21 @@ void linkTick(){
     }else if(pendingType==PING&&p.type==PONG&&p.len==4){
       waiting=false;lastReply=millis();view.heap=get32(p.payload);
       view.rttMs=lastReply-lastSend;setConnection(true,false);
+    }else if((pendingType==WIFI_START||pendingType==WIFI_POLL)&&p.type==WIFI_RESULT&&p.len>=4&&scan.status==ScanStatus::Scanning){
+      const uint8_t status=p.payload[0],total=p.payload[1],offset=p.payload[2],count=p.payload[3];
+      waiting=false;lastReply=millis();
+      if(status==SCAN_ERROR){scan.status=ScanStatus::Failed;}
+      else if(status==SCAN_BUSY&&p.len==4&&count==0){}
+      else if(status==SCAN_READY&&total<=WIFI_LIMIT&&offset==scan.count&&(!offset||total==scan.total)&&count<=WIFI_BATCH&&
+              offset+count<=total&&(count||offset==total)&&p.len==4+count*WIFI_RECORD){
+        scan.total=total;
+        for(uint8_t i=0;i<count;++i){
+          const uint8_t *r=p.payload+4+i*WIFI_RECORD;auto &net=networks[scan.count++];
+          memcpy(net.ssid,r,32);net.ssid[32]=0;for(char &c:net.ssid){if(c&&uint8_t(c)<32)c=32;}net.rssi=int8_t(r[32]);net.channel=r[33];net.secured=r[34]!=0;
+        }
+        if(scan.count==scan.total)scan.status=ScanStatus::Ready;
+      }else scan.status=ScanStatus::Failed;
+      if(scan.status!=ScanStatus::Scanning)needSync=true;
     }else if(pendingType==DATA&&view.testing&&p.type==ACK&&p.len==4){
       waiting=false;lastReply=millis();view.heap=get32(p.payload);
       view.verifiedBytes+=MAX_PAYLOAD;
@@ -111,7 +142,7 @@ void linkTick(){
     }
   }
   now=millis();
-  if(waiting&&now-lastSend>1000){
+  if(waiting&&now-lastSend>(pendingType==WIFI_START?3000UL:1000UL)){
     waiting=false;
     if(view.testing){view.testing=false;view.rate=0;needSync=true;Serial.println("Sunset Link: transfer timed out");}
     if(view.synced)setConnection(false,false);
@@ -119,6 +150,14 @@ void linkTick(){
   }
   view.errors=parser.errors;
   if(view.connected&&now-lastReply>3000)setConnection(false,false);
+  if(scan.status==ScanStatus::Scanning&&now-scanStarted>20000){
+    linkScanCancel();scan.status=ScanStatus::Failed;
+  }
+  if(!waiting&&scan.status==ScanStatus::Scanning){
+    if(scanStartPending){scanStartPending=false;transmit(WIFI_START);}
+    else if(now-lastSend>=300)transmit(WIFI_POLL);
+    return;
+  }
   if(!waiting&&!view.testing&&(now-lastSend>=1000||(needSync&&view.synced))){
     // Legacy v1 firmware can answer PING but cannot synchronize. Never use it
     // for jobs; alternate discovery probes until a compatible peer returns.

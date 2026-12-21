@@ -8,7 +8,7 @@
 #include <math.h>
 #include <vector>
 
-enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate, Bluetooth, Audio, Link };
+enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate, Bluetooth, Audio, Link, Extensions };
 static Screen screen = Screen::Home;
 static UiCanvas ui;
 static Screen playerReturn = Screen::Videos;
@@ -60,9 +60,9 @@ static String timeString() { int m=timeMinutes(); char buf[8]; snprintf(buf,size
 static void drawHome() {
   ui.fillScreen(BG); label("Sunset",14,12,WHITE,2); label(SUNSET_VERSION,94,17,MUTED);
   label(clockSet?timeString():"--:--",268,17,MUTED); ui.drawFastHLine(12,42,296,LINE);
-  const char *titles[]={"Videos","Files","Clock","Calculator","Settings"};
-  const char *icons[]={">","=","O","+","*"};
-  for(int i=0;i<5;i++) { int x=12+(i%3)*100,y=53+(i/3)*88; ui.fillRoundRect(x,y,96,78,9,CARD);
+  const char *titles[]={"Videos","Files","Clock","Calculator","Settings","Extensions"};
+  const char *icons[]={">","=","O","+","*","~"};
+  for(int i=0;i<6;i++) { int x=12+(i%3)*100,y=53+(i/3)*88; ui.fillRoundRect(x,y,96,78,9,CARD);
     center(icons[i],x+48,y+28,ACCENT,3); center(titles[i],x+48,y+61,WHITE); }
   label(sdReady?"SD ready":cardChecked?"No SD card":"SD not checked",14,218,MUTED); label("Media OS",245,218,MUTED);
 }
@@ -208,6 +208,46 @@ static void drawLink(){
   button(13,197,294,31,v.testing?"Testing...":"Test transfer",v.synced?CARD:LINE);
   lastLinkDraw=millis();lastLinkView=v;
 }
+static uint8_t extPage=0;
+static uint32_t lastExtDraw=0;
+static LinkScanView lastExtScan{};
+static bool lastExtEnabled=false,lastExtConnected=false,lastExtSynced=false,lastExtCap=false;
+static void drawExtensions(){
+  auto v=linkView();auto scan=linkScanView();bool available=linkCanScan();
+  header("Extensions");
+  if(!v.enabled){
+    center("Optional modules are off",160,83,MUTED);
+    center("Sunset works independently",160,106,WHITE);
+    button(13,144,294,35,"Enable Sunset Link");
+  }else if(!v.synced){
+    center(v.connected?"Update DevKit firmware":"Searching for a module...",160,83,WHITE);
+    center("Sunset remains standalone",160,106,MUTED);
+    button(13,144,294,35,"Link settings");
+  }else if(!available){
+    center("Module connected",160,77,ACCENT);
+    center("Wi-Fi tool requires updated firmware",160,106,MUTED);
+    button(13,144,294,35,"Link settings");
+  }else{
+    label("Wi-Fi explorer",12,52,ACCENT);
+    button(226,48,82,25,scan.status==ScanStatus::Scanning?"Scanning":"Scan",scan.status==ScanStatus::Scanning?LINE:CARD);
+    if(scan.status==ScanStatus::Idle)center("Tap Scan to discover networks",160,119,MUTED);
+    else if(scan.status==ScanStatus::Scanning)center("Listening for nearby access points...",160,119,MUTED);
+    else if(scan.status==ScanStatus::Failed)center("Scan failed. Tap Scan to retry.",160,119,MUTED);
+    else if(!scan.count)center("No networks found",160,119,MUTED);
+    if(scan.status==ScanStatus::Ready&&scan.count){
+      for(uint8_t row=0;row<4;++row){
+        LinkNetwork net;uint8_t index=extPage*4+row;if(!linkNetwork(index,net))break;
+        int y=81+row*29;
+        ui.fillRoundRect(10,y,300,26,5,CARD);
+        label(shortName(String(net.ssid),28),16,y+3,WHITE);
+        label(String("CH ")+String(net.channel)+"   "+String(int(net.rssi))+" dBm   "+(net.secured?"Secured":"Open"),16,y+14,MUTED);
+      }
+      button(10,205,70,27,"Prev");button(240,205,70,27,"Next");
+      center(String(extPage+1)+"/"+String((scan.count+3)/4)+"  ("+String(scan.count)+")",160,218,MUTED);
+    }
+  }
+  lastExtDraw=millis();lastExtScan=scan;lastExtEnabled=v.enabled;lastExtConnected=v.connected;lastExtSynced=v.synced;lastExtCap=available;
+}
 static void drawBluetooth(){
   auto v=bluetoothView();header("Bluetooth");
   center(shortName(String(v.status),46),160,56,ACCENT);
@@ -248,6 +288,7 @@ static void changeScreen(Screen next) {
   if(screen==Screen::Player && next!=Screen::Player)closeVideo();
   if(screen==Screen::Audio&&next!=Screen::Audio)bluetoothCloseAudio();
   if(screen==Screen::Link&&next!=Screen::Link)linkCancelTest();
+  if(screen==Screen::Extensions&&next!=Screen::Extensions)linkScanCancel();
   screen=next;notice="";
   switch(screen) {
     case Screen::Home:drawHome();break;
@@ -258,6 +299,7 @@ static void changeScreen(Screen next) {
     case Screen::Settings:drawSettings();break;
     case Screen::Bluetooth:btPage=0;drawBluetooth();break;
     case Screen::Link:drawLink();break;
+    case Screen::Extensions:extPage=0;drawExtensions();break;
     case Screen::Audio:drawAudio();break;
     case Screen::Calibrate:calStep=0;drawCalibrate();break;
     default:break;
@@ -311,7 +353,7 @@ static void onTap(int x,int y) {
     return;
   }
   if(screen==Screen::Home) { if(x<12||y<53||y>=219)return; int col=(x-12)/100,row=(y-53)/88; if(col>2||row>1)return;
-    const Screen apps[]={Screen::Videos,Screen::Files,Screen::Clock,Screen::Calculator,Screen::Settings};int i=row*3+col;if(i<5)changeScreen(apps[i]);return; }
+    const Screen apps[]={Screen::Videos,Screen::Files,Screen::Clock,Screen::Calculator,Screen::Settings,Screen::Extensions};int i=row*3+col;if(i<6)changeScreen(apps[i]);return; }
   if(screen==Screen::Files||screen==Screen::Videos) {
     if(y<43&&x>=260){cardChecked=true;mountCard();loadFolder();drawBrowser();return;}
     if(y>=204){if(x<80){if(folder!="/"){folder=parentFolder(folder);loadFolder();}}else if(x<150&&page>0)--page;else if(x>=170&&x<235&&(page+1)*4<entries.size())++page;notice="";drawBrowser();return;}
@@ -330,6 +372,18 @@ static void onTap(int x,int y) {
     else if(y>=105&&y<137){if(x<156)changeScreen(Screen::Calibrate);else{cycleVideoSpeed();drawSettings();}}
     else if(y>=143&&y<175){if(x>=161)sdFastMode=!sdFastMode;cardChecked=true;mountCard();drawSettings();}
     else if(y>=181&&y<216)changeScreen(x<156?Screen::Bluetooth:Screen::Link);
+    return;
+  }
+  if(screen==Screen::Extensions){
+    auto v=linkView();auto scan=linkScanView();
+    if(!v.enabled&&y>=144&&y<179){linkSetEnabled(true);drawExtensions();}
+    else if(!linkCanScan()&&y>=144&&y<179)changeScreen(Screen::Link);
+    else if(linkCanScan()&&x>=226&&y>=48&&y<73){if(linkScanStart())extPage=0;drawExtensions();}
+    else if(linkCanScan()&&scan.status==ScanStatus::Ready&&y>=205&&y<232){
+      if(x<80&&extPage>0)--extPage;
+      else if(x>=240&&(extPage+1)*4<scan.count)++extPage;
+      drawExtensions();
+    }
     return;
   }
   if(screen==Screen::Link){if(y>=67&&y<97)linkSetEnabled(!linkView().enabled);else if(y>=197&&y<228)linkTest();else return;drawLink();return;}
@@ -387,6 +441,12 @@ void loop() {
        v.testing!=old.testing||v.heap/1024!=old.heap/1024||v.rttMs!=old.rttMs||
        v.verifiedBytes!=old.verifiedBytes||v.rate!=old.rate||v.errors!=old.errors)drawLink();
     else lastLinkDraw=millis();
+  }
+  if(screen==Screen::Extensions&&millis()-lastExtDraw>=350){
+    auto v=linkView();auto scan=linkScanView();
+    if(v.enabled!=lastExtEnabled||v.connected!=lastExtConnected||v.synced!=lastExtSynced||linkCanScan()!=lastExtCap||
+       scan.status!=lastExtScan.status||scan.count!=lastExtScan.count)drawExtensions();
+    else lastExtDraw=millis();
   }
   if((screen==Screen::Bluetooth||screen==Screen::Audio)&&millis()-lastBtDraw>=500){
     auto v=bluetoothView();
