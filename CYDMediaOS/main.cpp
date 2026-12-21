@@ -9,9 +9,10 @@
 #include <math.h>
 #include <vector>
 
-enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate, Bluetooth, Audio, Link, Extensions, WifiExplorer, WifiNetworks, WifiPassword, Quick };
+enum class Screen { Home, Videos, Files, Player, Clock, Calculator, Settings, Calibrate, Bluetooth, Audio, Link, Extensions, WifiExplorer, WifiNetworks, WifiPassword, Quick, Music, FileActions, FileName, FileDelete };
 static Screen screen = Screen::Home;
 static UiCanvas ui;
+static Screen audioReturn=Screen::Music;
 static Screen playerReturn = Screen::Videos, linkReturn=Screen::Settings;
 static const uint16_t BG=0x10A4, CARD=0x1948, LINE=0x2A2C, WHITE=0xF7DF, MUTED=0xA533, ACCENT=0xFC49, OK=0x7EAC;
 static bool touchDown = false, bootDown = false, calibrationFromSettings=false;
@@ -29,6 +30,18 @@ static BluetoothView lastBtView{};
 struct Entry { String name, path; bool dir; };
 static std::vector<Entry> entries;
 static size_t page = 0;
+static std::vector<String> musicQueue;
+static bool shuffleMusic=false,repeatMusic=false,musicActive=false;
+static bool audioScrub=false,audioResume=false;
+static uint32_t audioScrubMs=0,lastAudioDraw=0;
+static bool manageFiles=false,moveClipboard=false,makeFolder=false;
+static String selectedFile,clipboardPath,fileInput;
+static bool selectedDir=false;
+static File copySource,copyDest;
+static String copyTarget;
+static uint32_t copySize=0,copyWritten=0,lastCopyDraw=0;
+static bool copying=false;
+
 static bool truncated = false;
 static int clockBaseMinutes = 0;
 static uint32_t clockBaseMs = 0;
@@ -56,7 +69,7 @@ static void header(const char *title) {
 static String shortName(const String &s, unsigned maxChars=30) {
   return s.length() <= maxChars ? s : s.substring(0,maxChars-3)+"...";
 }
-static bool isAudio(String s){s.toLowerCase();return s.endsWith(".pcm");}
+static bool isAudio(String s){s.toLowerCase();return (s.endsWith(".pcm")&&!s.endsWith(".audio.pcm"))||s.endsWith(".wav")||s.endsWith(".mp3");}
 static bool isVideo(String s) { s.toLowerCase(); return s.endsWith(".mjpeg"); }
 static String parentFolder(const String &path) { int p=path.lastIndexOf('/'); return p<=0?String("/"):path.substring(0,p); }
 static int timeMinutes() { int internetMinutes;if(wifiLocalTime(internetMinutes))return internetMinutes; return (clockBaseMinutes + (millis()-clockBaseMs)/60000UL)%1440; }
@@ -66,7 +79,7 @@ static uint32_t homeSignature(){
   auto w=wifiView();auto l=linkView();auto b=bluetoothView();
   return uint32_t(timeMinutes()) | uint32_t(clockSet||w.timeValid)<<11 | uint32_t(w.state)<<12 |
          uint32_t(b.enabled)<<16 | uint32_t(b.connected)<<17 | uint32_t(l.enabled)<<18 |
-         uint32_t(l.synced)<<19 | uint32_t(sdReady)<<20 | uint32_t(cardChecked)<<21;
+         uint32_t(l.synced)<<19 | uint32_t(sdReady)<<20 | uint32_t(cardChecked)<<21 | uint32_t(musicActive)<<23;
 }
 static void statusItem(int x,const char *name,bool active,bool pending=false){
   ui.fillCircle(x,13,3,active?OK:pending?ACCENT:MUTED);label(name,x+7,9,active?WHITE:MUTED);
@@ -99,6 +112,8 @@ static void appIcon(int id,int cx,int cy,uint16_t color){
       ui.fillCircle(cx,cy,10,BG);ui.fillCircle(cx,cy,5,color);break;
     case 5:
       for(int r=0;r<2;++r)for(int c=0;c<2;++c)ui.fillRoundRect(cx-12+c*13,cy-12+r*13,11,11,3,BG);break;
+    case 7:
+      ui.fillCircle(cx-6,cy+7,5,BG);ui.fillCircle(cx+7,cy+4,5,BG);ui.fillRect(cx-2,cy-11,3,19,BG);ui.fillRect(cx+11,cy-12,3,17,BG);ui.fillRect(cx,cy-12,13,3,BG);break;
     case 6: // Wi-Fi explorer
       ui.drawCircle(cx,cy,13,BG);ui.drawCircle(cx,cy,8,BG);ui.fillCircle(cx,cy,3,BG);ui.drawFastHLine(cx-14,cy,28,BG);break;
   }
@@ -106,14 +121,15 @@ static void appIcon(int id,int cx,int cy,uint16_t color){
 static void drawHome(){
   ui.fillScreen(BG);drawStatusBar();
   label("Sunset",12,36,WHITE,2);label(SUNSET_VERSION,97,42,MUTED);
-  const char *titles[]={"Videos","Files","Clock","Calculator","Settings","Extensions"};
-  const uint16_t colors[]={0xFD0D,0xE66D,0x6E5C,0xB39D,0xAEBB,0x76D1};
-  for(int i=0;i<6;++i){
-    int x=10+(i%3)*102,y=65+(i/3)*76;
-    ui.fillRoundRect(x,y,96,70,9,CARD);
-    appIcon(i,x+48,y+25,colors[i]);center(titles[i],x+48,y+57,WHITE);
+  const char *titles[]={"Videos","Music","Files","Clock","Calculator","Settings","Extensions"};
+  const int icons[]={0,7,1,2,3,4,5};
+  const uint16_t colors[]={0xFD0D,0xD59B,0xE66D,0x6E5C,0xB39D,0xAEBB,0x76D1};
+  for(int i=0;i<7;++i){
+    int x=6+(i%4)*78,y=65+(i/4)*76;
+    ui.fillRoundRect(x,y,74,70,9,CARD);
+    appIcon(icons[i],x+37,y+25,colors[i]);center(titles[i],x+37,y+57,WHITE);
   }
-  label(sdReady?"SD ready":cardChecked?"No SD card":"SD not checked",12,222,MUTED);
+  label(musicActive?"Music playing":sdReady?"SD ready":cardChecked?"No SD card":"SD not checked",12,222,MUTED);
   label("Swipe down for controls",172,222,MUTED);
 }
 static uint32_t quickSignature=0;
@@ -141,7 +157,7 @@ static void loadFolder() {
   while(true) {
     File f=dir.openNextFile(); if(!f) break;
     String n=f.name(); int slash=n.lastIndexOf('/'); if(slash>=0) n=n.substring(slash+1);
-    bool isDir=f.isDirectory(); bool allowed=screen==Screen::Files || isDir || isVideo(n);
+    bool isDir=f.isDirectory(); bool allowed=screen==Screen::Files || isDir || (screen==Screen::Music?isAudio(n):isVideo(n));
     if(allowed && n.length() && !n.startsWith(".")) {
       if(entries.size()>=120) { truncated=true; f.close(); break; }
       String path=(folder=="/"?String("/"):folder+"/")+n; entries.push_back({n,path,isDir});
@@ -151,18 +167,27 @@ static void loadFolder() {
   dir.close();
 }
 static void drawBrowser() {
-  header(screen==Screen::Videos?"Videos":"Files");
-  button(260,7,51,30,"Retry"); label(shortName(folder,36),13,50,MUTED);
+  header(screen==Screen::Videos?"Videos":screen==Screen::Music?"Music":"Files");
+  button(260,7,51,30,"Retry");
+  if(screen==Screen::Files)button(190,7,65,30,manageFiles?"Done":"Manage",manageFiles?ACCENT:CARD);
+  if(screen==Screen::Music&&currentAudio.length())button(180,7,74,30,"Now playing");
+  label(shortName(folder,36),13,50,MUTED);
   if(!sdReady) { center("No SD card mounted",160,106); center("Insert FAT32 card and tap Retry",160,132,MUTED); return; }
-  if(entries.empty()) { center("No files found",160,109); center(screen==Screen::Videos?"Copy .mjpeg files to /videos":"This folder is empty",160,132,MUTED); }
-  for(size_t i=0;i<4;i++) { size_t at=page*4+i; if(at>=entries.size()) break; int y=67+i*33;
+  int rows=screen==Screen::Files&&manageFiles?3:4;
+  if(entries.empty()) { center("No files found",160,109); center(screen==Screen::Videos?"Copy .mjpeg files to /videos":screen==Screen::Music?"Copy MP3, WAV or PCM to /music":"This folder is empty",160,132,MUTED); }
+  for(int i=0;i<rows;i++) { size_t at=page*rows+i; if(at>=entries.size()) break; int y=67+i*33;
     ui.fillRoundRect(10,y,300,29,5,CARD); label(entries[at].dir?"[DIR]":"FILE",18,y+10,ACCENT);
     label(shortName(entries[at].name,38),66,y+10); }
+  if(screen==Screen::Files&&manageFiles){
+    button(10,169,96,28,"New folder");button(111,169,96,28,clipboardPath.length()?"Paste":"No clipboard");
+    button(212,169,98,28,clipboardPath.length()?"Clear":"Select file");
+  }
   button(10,204,70,28,"Up"); button(84,204,65,28,"Prev"); button(170,204,65,28,"Next");
-  label(String(page+1)+"/"+String(max(size_t(1),(entries.size()+3)/4)),239,212,MUTED);
+  label(String(page+1)+"/"+String(max(size_t(1),(entries.size()+rows-1)/rows)),239,212,MUTED);
   if(truncated) label("120+",278,50,MUTED);
-  if(notice.length()) { ui.fillRect(0,181,320,22,BG); center(shortName(notice,45),160,192,ACCENT); }
+  if(notice.length()){ui.fillRect(8,49,304,15,BG);center(shortName(notice,46),160,56,ACCENT);}
 }
+static String timeMs(uint32_t ms){uint32_t sec=ms/1000;char b[20];if(sec>=3600)snprintf(b,sizeof(b),"%lu:%02lu:%02lu",(unsigned long)(sec/3600),(unsigned long)(sec/60%60),(unsigned long)(sec%60));else snprintf(b,sizeof(b),"%lu:%02lu",(unsigned long)(sec/60),(unsigned long)(sec%60));return String(b);}
 static String mediaTime(uint32_t frames) {
   uint32_t s=frames/videoFps;char buf[20];
   if(s>=3600 || totalFrames/videoFps>=3600) snprintf(buf,sizeof(buf),"%lu:%02lu:%02lu",(unsigned long)(s/3600),(unsigned long)(s/60%60),(unsigned long)(s%60));
@@ -220,7 +245,7 @@ static void drawPlayerOverlay() {
   if(playback==Playback::Playing){ui.fillRect(153,214,4,16,BG);ui.fillRect(163,214,4,16,BG);}
   else ui.fillTriangle(155,213,155,231,169,222,BG);
   ui.fillRoundRect(198,207,42,30,7,CARD);ui.fillTriangle(209,214,209,230,224,222,WHITE);ui.fillRect(226,214,3,16,WHITE);
-  center(videoSpeedLabel(),36,222,MUTED);drawPlayerFps();
+  center(videoSpeedLabel(),36,222,MUTED);if(videoHasAudio())center("BT audio",36,233,OK);drawPlayerFps();
 }
 static void hidePlayerOverlay(){playerControls=false;setVideoOverlay(false);}
 static bool indexingProgress(uint32_t at,uint32_t bytes){
@@ -291,8 +316,9 @@ static void drawSettings(){
       label("Headphone audio",107,58);
       label(shortName(String(b.status),32),107,82,MUTED);
       button(107,109,201,32,"Manage headphones");
-      label("Wi-Fi pauses during Bluetooth",107,166,MUTED);
-      label("Turn off BT to restore Wi-Fi",107,183,MUTED);break;
+      button(107,153,201,32,String("Video delay: ")+String(videoAudioDelay())+" ms");
+      label("Adjust for headphone latency",107,193,MUTED);
+      label("Wi-Fi pauses during Bluetooth",107,212,MUTED);break;
     case SettingsTab::Storage:
       label(sdReady?"SD card mounted":"SD card not mounted",107,58,sdReady?ACCENT:MUTED);
       if(sdReady)label(String("SD clock: ")+String(sdClockHz/1000000)+" MHz",107,81,MUTED);
@@ -457,15 +483,87 @@ static void drawBluetooth(){
   }
   lastBtView=v;lastBtDraw=millis();
 }
+static void drawAudioTimeline(){
+  uint32_t duration=bluetoothAudioDurationMs(),at=audioScrub?audioScrubMs:bluetoothAudioPositionMs();
+  at=min(at,duration);
+  ui.fillRect(10,128,300,34,BG);ui.fillRoundRect(16,135,288,5,2,LINE);
+  int x=16+(duration?uint64_t(at)*288/duration:0);if(x>16)ui.fillRoundRect(16,135,x-16,5,2,ACCENT);ui.fillCircle(x,137,4,WHITE);
+  label(timeMs(at),16,149,MUTED);center(timeMs(duration),278,153,MUTED);
+  lastAudioDraw=millis();
+}
 static void drawAudio(){
-  header("Audio");auto v=bluetoothView();
-  center(shortName(currentAudio.substring(currentAudio.lastIndexOf('/')+1),40),160,77,WHITE);
-  center(v.audioPlaying?(v.audioPaused?"Paused":"Playing via Bluetooth"):"Stopped",160,110,ACCENT);
-  center("PCM / 44.1 kHz stereo",160,140,MUTED);
-  button(13,157,142,33,v.audioPlaying?(v.audioPaused?"Resume":"Pause"):"Replay");
-  button(161,157,146,33,"Stop");
-  button(13,202,50,30,"-");button(257,202,50,30,"+");center(String("Volume ")+String(audioVolume())+"%",160,217,MUTED);
+  header("Music");auto v=bluetoothView();
+  center(shortName(currentAudio.substring(currentAudio.lastIndexOf('/')+1),40),160,58,WHITE);
+  bool art=false;String cover=currentAudio.substring(0,currentAudio.lastIndexOf('.'))+".jpg";
+  File jpg;if(currentAudio.length())jpg=SD.open(cover);if(jpg&&!jpg.isDirectory()&&jpg.size()>0&&jpg.size()<=16384){
+    size_t size=jpg.size();uint8_t *data=(uint8_t*)malloc(size);
+    if(data){if(jpg.read(data,size)==size)art=tft.drawJpg(data,size,tft.width()*137/320,uiPhysicalY(69),tft.width()*46/320,uiPhysicalY(44),0,0,0.5f,0.5f);free(data);}
+  }if(jpg)jpg.close();if(!art)appIcon(7,160,91,ACCENT);
+  center(v.audioPlaying?(v.audioPaused?"Paused":"Bluetooth audio"):bluetoothAudioEnded()?"Finished":"Stopped",160,119,MUTED);
+  drawAudioTimeline();
+  button(10,168,57,32,"Prev");button(73,168,82,32,v.audioPlaying?(v.audioPaused?"Resume":"Pause"):"Play",ACCENT,BG);
+  button(161,168,75,32,"Stop");button(242,168,68,32,"Next");
+  button(10,207,80,26,shuffleMusic?"Shuffle ON":"Shuffle OFF",shuffleMusic?LINE:CARD);
+  button(95,207,80,26,repeatMusic?"Repeat ON":"Repeat OFF",repeatMusic?LINE:CARD);
+  button(180,207,38,26,"-");center(String(audioVolume())+"%",246,220,MUTED);button(272,207,38,26,"+");
   lastBtView=v;lastBtDraw=millis();
+}
+static bool startMusic(const String &path){
+  if(!bluetoothView().connected)return false;
+  String lower=path;lower.toLowerCase();if(lower.endsWith(".mp3")){ui.fillRect(0,45,320,195,BG);center("Preparing MP3...",160,108,WHITE,2);center("Building seek timeline",160,135,MUTED);}
+  if(!bluetoothOpenAudio(path))return false;
+  currentAudio=path;musicActive=true;return true;
+}
+static bool stepMusic(int direction){
+  if(musicQueue.empty())return false;
+  int n=musicQueue.size(),at=-1;for(int i=0;i<n;++i)if(musicQueue[i]==currentAudio){at=i;break;}
+  if(shuffleMusic&&n>1&&direction>0){int k=(at+1+random(n-1)+n)%n;return startMusic(musicQueue[k]);}
+  int next=(at+direction+n)%n;return startMusic(musicQueue[next]);
+}
+static String baseName(const String &path){return path.substring(path.lastIndexOf('/')+1);}
+static String childPath(const String &name){return (folder=="/"?String("/"):folder+"/")+name;}
+static bool safeName(const String &n){
+  if(!n.length()||n.length()>64||n.startsWith(".")||n.endsWith(".")||n.endsWith(" "))return false;
+  for(size_t i=0;i<n.length();++i){char c=n[i];if(c<32||strchr("/\\:*?\"<>|",c))return false;}return true;
+}
+static bool samePath(String a,String b){a.toLowerCase();b.toLowerCase();return a==b;}
+static bool insidePath(String p,String root){p.toLowerCase();root.toLowerCase();return p==root||p.startsWith(root+"/");}
+static void drawFileActions(){
+  header("File actions");center(shortName(baseName(selectedFile),42),160,57);
+  button(12,77,146,38,"Open");button(162,77,146,38,"Rename");
+  button(12,121,146,38,selectedDir?"Copy unavailable":"Copy");button(162,121,146,38,"Move");
+  button(12,165,296,38,"Delete",LINE);
+  center("Operations affect this item only",160,224,MUTED);
+}
+static void drawFileName(){
+  header(makeFolder?"New folder":"Rename");
+  ui.fillRoundRect(9,51,302,31,5,CARD);label(shortName(fileInput,44),15,61);
+  for(int r=0;r<4;++r){const char *row=keyboardRows[keyboardMode()][r];for(int c=0;c<int(strlen(row));++c)button(6+c*31,88+r*28,29,25,String(row[c]));}
+  button(6,202,48,30,"Aa");button(59,202,46,30,"123");button(110,202,69,30,"Space");button(184,202,50,30,"Del");button(239,202,75,30,"Save",ACCENT,BG);
+}
+static void drawFileDelete(){header("Delete item");center(shortName(baseName(selectedFile),42),160,88);center(selectedDir?"Only empty folders can be deleted":"This cannot be undone",160,116,MUTED);button(15,164,142,40,"Cancel");button(163,164,142,40,"Delete",ACCENT,BG);}
+static void finishCopy(bool success,const char *message){
+  if(copySource)copySource.close();if(copyDest)copyDest.close();
+  if(!success&&copyTarget.length())SD.remove(copyTarget);
+  copying=false;copyTarget="";notice=message;if(success)clipboardPath="";loadFolder();drawBrowser();
+}
+static void drawCopy(){header("Copying");center(shortName(baseName(copyTarget),40),160,90);uint32_t percent=copySize?uint64_t(copyWritten)*100/copySize:100;center(String(percent)+"%",160,127,ACCENT,2);button(80,169,160,38,"Cancel");}
+static void pasteFile(){
+  if(!clipboardPath.length()){notice="Select Copy or Move first";return;}
+  String dest=childPath(baseName(clipboardPath));
+  if(insidePath(dest,clipboardPath)||SD.exists(dest)){notice="Destination already exists or is invalid";return;}
+  if(moveClipboard){if(SD.rename(clipboardPath,dest)){clipboardPath="";loadFolder();notice="Moved";}else notice="Move failed";return;}
+  copySource=SD.open(clipboardPath);if(!copySource||copySource.isDirectory()){if(copySource)copySource.close();notice="Cannot copy this item";return;}
+  copyDest=SD.open(dest,FILE_WRITE);
+  if(!copyDest){copySource.close();notice="Cannot create destination";return;}
+  copyTarget=dest;copySize=copySource.size();copyWritten=0;copying=true;drawCopy();
+}
+static void tickCopy(){
+  uint8_t buf[2048];
+  if(copyWritten>=copySize){copyDest.flush();copyDest.close();File check=SD.open(copyTarget);bool ok=check&&check.size()==copySize;if(check)check.close();finishCopy(ok,ok?"Copied":"Copy incomplete; partial removed");return;}
+  size_t want=min(sizeof(buf),size_t(copySize-copyWritten));size_t n=copySource.read(buf,want);
+  if(n!=want||copyDest.write(buf,n)!=n){finishCopy(false,"Copy failed; partial removed");return;}
+  copyWritten+=n;if(millis()-lastCopyDraw>=400){lastCopyDraw=millis();drawCopy();}
 }
 static void drawCalibrate() {
   ui.fillScreen(BG); center("Touch the cross with your stylus",160,120,WHITE);
@@ -474,7 +572,7 @@ static void drawCalibrate() {
 }
 static void changeScreen(Screen next) {
   if(screen==Screen::Player && next!=Screen::Player)closeVideo();
-  if(screen==Screen::Audio&&next!=Screen::Audio)bluetoothCloseAudio();
+  if(screen==Screen::Audio&&next!=Screen::Audio)audioScrub=false;
   if(screen==Screen::Link&&next!=Screen::Link)linkCancelTest();
   if(screen==Screen::WifiExplorer&&next!=Screen::WifiExplorer)linkScanCancel();
   if(screen==Screen::WifiPassword&&next!=Screen::WifiPassword){memset(joinPass,0,sizeof(joinPass));joinReveal=false;}
@@ -483,7 +581,8 @@ static void changeScreen(Screen next) {
     case Screen::Home:drawHome();break;
     case Screen::Quick:drawQuick();break;
     case Screen::Videos:if(!cardChecked){cardChecked=true;mountCard();}folder="/videos";loadFolder();drawBrowser();break;
-    case Screen::Files:if(!cardChecked){cardChecked=true;mountCard();}folder="/";loadFolder();drawBrowser();break;
+    case Screen::Music:if(!cardChecked){cardChecked=true;mountCard();}folder="/music";loadFolder();drawBrowser();break;
+    case Screen::Files:manageFiles=false;if(!cardChecked){cardChecked=true;mountCard();}folder="/";loadFolder();drawBrowser();break;
     case Screen::Clock:drawClock();break;
     case Screen::Calculator:drawCalculator();break;
     case Screen::Settings:drawSettings();break;
@@ -500,7 +599,7 @@ static void changeScreen(Screen next) {
 }
 static void playSelected(const String &path) {
   if(screen!=Screen::Player)playerReturn=screen;
-  wifiSetPaused(true);currentVideo=path;screen=Screen::Player;scrubbing=false;playerControls=false;
+  bluetoothCloseAudio();musicActive=false;wifiSetPaused(true);currentVideo=path;screen=Screen::Player;scrubbing=false;playerControls=false;
   ui.fillScreen(TFT_BLACK);
   bool ok=openVideo(path,indexingProgress);lastControlAction=millis();
   if(!ok)drawPlayerOverlay();
@@ -512,7 +611,7 @@ static void stepVideo(int direction){
   int start=-1;for(size_t i=0;i<entries.size();++i)if(entries[i].path==currentVideo){start=int(i);break;}
   int n=int(entries.size());if(start<0)start=direction>0?n-1:0;
   for(int i=1;i<=n;++i){int k=(start+direction*i+n)%n;if(!entries[k].dir&&isVideo(entries[k].name)){
-    String next=entries[k].path;page=size_t(k)/4;playSelected(next);drawPlayerOverlay();return;}}
+    String next=entries[k].path;page=size_t(k)/(playerReturn==Screen::Files&&manageFiles?3:4);playSelected(next);drawPlayerOverlay();return;}}
 }
 static void updateScrub(int x){
   uint32_t next=uint64_t(constrain(x,16,304)-16)*totalFrames/288;
@@ -539,18 +638,37 @@ static void onTap(int x,int y) {
     }else if(y>=34&&y<160&&(playback==Playback::Playing||playback==Playback::Paused))hidePlayerOverlay();
     return;
   }
+  if(copying){if(y>=169&&y<207)finishCopy(false,"Copy cancelled");return;}
+  if(screen==Screen::FileActions||screen==Screen::FileDelete||screen==Screen::FileName){
+    if(y<43&&x<51){screen=Screen::Files;drawBrowser();return;}
+    if(screen==Screen::FileActions){
+      if(y>=77&&y<115&&x<160){screen=Screen::Files;if(selectedDir){folder=selectedFile;loadFolder();drawBrowser();}else if(isVideo(selectedFile))playSelected(selectedFile);else if(isAudio(selectedFile)&&startMusic(selectedFile)){musicQueue={selectedFile};audioReturn=Screen::Files;changeScreen(Screen::Audio);}else{notice="Cannot open item";drawBrowser();}return;}
+      if(musicActive){notice="Stop music before file operations";screen=Screen::Files;drawBrowser();return;}bluetoothCloseAudio();
+      if(y>=77&&y<115){makeFolder=false;fileInput=baseName(selectedFile);keyboardUpper=keyboardSymbols=false;screen=Screen::FileName;drawFileName();}
+      else if(y>=121&&y<159){if(x>=160||!selectedDir){clipboardPath=selectedFile;moveClipboard=x>=160;notice=moveClipboard?"Move: choose destination":"Copy: choose destination";}else notice="Folder copy unavailable";screen=Screen::Files;drawBrowser();}
+      else if(y>=165&&y<203){screen=Screen::FileDelete;drawFileDelete();}return;
+    }
+    if(screen==Screen::FileDelete){if(y>=164&&y<204){if(x>=160){bool ok=selectedDir?SD.rmdir(selectedFile):SD.remove(selectedFile);notice=ok?"Deleted":"Delete failed (folder must be empty)";if(ok&&samePath(clipboardPath,selectedFile))clipboardPath="";loadFolder();}screen=Screen::Files;drawBrowser();}return;}
+    if(y>=88&&y<200&&x>=6&&x<316){int r=(y-88)/28,c=(x-6)/31;const char *row=keyboardRows[keyboardMode()][r];if(c<int(strlen(row))&&fileInput.length()<64)fileInput+=row[c];}
+    else if(y>=202&&y<232){if(x<54){keyboardUpper=!keyboardUpper;keyboardSymbols=false;}else if(x<104)keyboardSymbols=!keyboardSymbols;else if(x<182&&fileInput.length()<64)fileInput+=' ';else if(x<239&&x>=183&&fileInput.length())fileInput.remove(fileInput.length()-1);else if(x>=239){
+      if(!safeName(fileInput)){notice="Invalid filename";screen=Screen::Files;drawBrowser();return;}
+      String dest=childPath(fileInput);bool ok=!SD.exists(dest)&&(makeFolder?SD.mkdir(dest):SD.rename(selectedFile,dest));
+      if(ok&&!makeFolder&&samePath(clipboardPath,selectedFile))clipboardPath=dest;
+      notice=ok?"Saved":"Name exists or operation failed";screen=Screen::Files;loadFolder();drawBrowser();return;
+    }}drawFileName();return;
+  }
   if(screen!=Screen::Home&&y<43&&x<51){
     if(screen==Screen::Bluetooth){settingsTab=SettingsTab::Bluetooth;changeScreen(Screen::Settings);}
     else if(screen==Screen::Link)changeScreen(linkReturn);
     else if(screen==Screen::WifiNetworks){settingsTab=SettingsTab::WiFi;changeScreen(Screen::Settings);}
     else if(screen==Screen::WifiPassword)changeScreen(Screen::WifiNetworks);
     else if(screen==Screen::WifiExplorer)changeScreen(Screen::Extensions);
-    else if(screen==Screen::Audio){bluetoothCloseAudio();screen=Screen::Files;drawBrowser();}
+    else if(screen==Screen::Audio){screen=audioReturn;audioScrub=false;drawBrowser();}
     else changeScreen(Screen::Home);
     return;
   }
-  if(screen==Screen::Home) { if(y<26){changeScreen(Screen::Quick);return;} if(x<10||y<65||y>=211)return; int col=(x-10)/102,row=(y-65)/76; if(col>2||row>1||(x-10)%102>=96||(y-65)%76>=70)return;
-    const Screen apps[]={Screen::Videos,Screen::Files,Screen::Clock,Screen::Calculator,Screen::Settings,Screen::Extensions};int i=row*3+col;if(i<6)changeScreen(apps[i]);return; }
+  if(screen==Screen::Home) { if(y<26){changeScreen(Screen::Quick);return;}if(y>=216&&x<150&&musicActive){audioReturn=Screen::Music;folder="/music";changeScreen(Screen::Music);changeScreen(Screen::Audio);return;} if(x<6||y<65||y>=211)return;int col=(x-6)/78,row=(y-65)/76;if(col>3||row>1||(x-6)%78>=74||(y-65)%76>=70)return;
+    const Screen apps[]={Screen::Videos,Screen::Music,Screen::Files,Screen::Clock,Screen::Calculator,Screen::Settings,Screen::Extensions};int i=row*4+col;if(i<7)changeScreen(apps[i]);return; }
   if(screen==Screen::Quick){
     if(y>=52&&y<94){if(x<157)wifiSetEnabled(!wifiView().enabled);else if(x>=163){settingsTab=SettingsTab::Bluetooth;changeScreen(Screen::Bluetooth);return;}}
     else if(y>=100&&y<138){if(x<157)linkSetEnabled(!linkView().enabled);else if(x>=163){changeScreen(Screen::Settings);return;}}
@@ -558,16 +676,22 @@ static void onTap(int x,int y) {
     else if(y>=211&&y<235){if(x<56)audioSetVolume(max(0,int(audioVolume())-5));else if(x>=264)audioSetVolume(min(100,int(audioVolume())+5));else if(x>=64&&x<=256)audioSetVolume((x-64)*100/192);}
     drawQuick();return;
   }
-  if(screen==Screen::Files||screen==Screen::Videos) {
-    if(y<43&&x>=260){cardChecked=true;mountCard();loadFolder();drawBrowser();return;}
-    if(y>=204){if(x<80){if(folder!="/"){folder=parentFolder(folder);loadFolder();}}else if(x<150&&page>0)--page;else if(x>=170&&x<235&&(page+1)*4<entries.size())++page;notice="";drawBrowser();return;}
-    if(y>=67&&y<199){size_t index=page*4+(y-67)/33;if(index>=entries.size())return; Entry e=entries[index];
+  if(screen==Screen::Files||screen==Screen::Videos||screen==Screen::Music) {
+    if(y<43&&x>=260){bluetoothCloseAudio();musicActive=false;cardChecked=true;mountCard();loadFolder();drawBrowser();return;}
+    if(y<43&&x>=180&&x<260){if(screen==Screen::Music&&currentAudio.length()){audioReturn=screen;changeScreen(Screen::Audio);return;}if(screen==Screen::Files){manageFiles=!manageFiles;page=0;drawBrowser();return;}}
+    int rows=screen==Screen::Files&&manageFiles?3:4;
+    if(y>=204){if(x<80){if(folder!="/"){folder=parentFolder(folder);loadFolder();}}else if(x<150&&page>0)--page;else if(x>=170&&x<235&&(page+1)*rows<entries.size())++page;notice="";drawBrowser();return;}
+    if(manageFiles&&screen==Screen::Files&&y>=169&&y<198){if(musicActive){notice="Stop music before file operations";drawBrowser();return;}bluetoothCloseAudio();
+      if(x<107){makeFolder=true;fileInput="";keyboardUpper=keyboardSymbols=false;screen=Screen::FileName;drawFileName();return;}
+      if(x<210){pasteFile();if(copying)return;}else clipboardPath="";drawBrowser();return;}
+    if(y>=67&&y<67+rows*33){size_t index=page*rows+(y-67)/33;if(index>=entries.size())return; Entry e=entries[index];
+      if(screen==Screen::Files&&manageFiles){selectedFile=e.path;selectedDir=e.dir;screen=Screen::FileActions;drawFileActions();return;}
       if(e.dir){folder=e.path;loadFolder();drawBrowser();}else if(isVideo(e.name)){playSelected(e.path);}
       else if(isAudio(e.name)){
         if(!bluetoothView().connected){notice="Connect headphones in Settings";drawBrowser();}
-        else if(bluetoothOpenAudio(e.path)){currentAudio=e.path;changeScreen(Screen::Audio);}
-        else{notice="Audio open failed";drawBrowser();}
-      }else{notice="Supported media: .mjpeg and .pcm";drawBrowser();}}return;
+        else if(startMusic(e.path)){musicQueue.clear();for(auto &entry:entries)if(!entry.dir&&isAudio(entry.name))musicQueue.push_back(entry.path);audioReturn=screen;changeScreen(Screen::Audio);}
+        else{notice="Audio open failed; try converted WAV";drawBrowser();}
+      }else{notice="Supported media: MJPEG, MP3, WAV, PCM";drawBrowser();}}return;
   }
   if(screen==Screen::Clock&&y>=158&&y<200) {int offset=x<87?60:x<163?-60:x<238?1:-1;clockBaseMinutes=(timeMinutes()+offset+1440)%1440;wifiUseManualTime();clockBaseMs=millis();clockSet=true;prefs.putInt("clock",clockBaseMinutes);drawClock();return;}
   if(screen==Screen::Calculator&&x>=10&&x<314&&y>=95&&y<235){int r=(y-95)/35,c=(x-10)/76;if(r<4&&c<4){calcKey(keys[r][c][0]);drawCalculator();}return;}
@@ -586,10 +710,10 @@ static void onTap(int x,int y) {
         else if(y>=169&&y<198){if(w.enabled){if(w.count==0&&w.state!=WifiState::Connected)wifiScan();changeScreen(Screen::WifiNetworks);return;}}
         else if(y>=204&&y<231&&w.remembered)wifiForget();break;
       case SettingsTab::Bluetooth:
-        if(y>=109&&y<141){changeScreen(Screen::Bluetooth);return;}break;
+        if(y>=109&&y<141){changeScreen(Screen::Bluetooth);return;}else if(y>=153&&y<185)cycleVideoAudioDelay();break;
       case SettingsTab::Storage:
-        if(y>=107&&y<140){sdFastMode=!sdFastMode;cardChecked=true;mountCard();}
-        else if(y>=154&&y<187){cardChecked=true;mountCard();}break;
+        if(y>=107&&y<140){bluetoothCloseAudio();musicActive=false;sdFastMode=!sdFastMode;cardChecked=true;mountCard();}
+        else if(y>=154&&y<187){bluetoothCloseAudio();musicActive=false;cardChecked=true;mountCard();}break;
       case SettingsTab::DateTime:
         if(y>=72&&y<101)wifiSetAutoTime(!w.autoTime);
         else if(y>=125&&y<154)wifiSyncTime();
@@ -669,12 +793,12 @@ static void onTap(int x,int y) {
     }
     drawBluetooth();return;
   }
-  if(screen==Screen::Audio&&y>=202&&y<232){if(x<63)audioSetVolume(max(0,int(audioVolume())-5));else if(x>=257)audioSetVolume(min(100,int(audioVolume())+5));drawAudio();return;}
-  if(screen==Screen::Audio&&y>=157&&y<190){
-    if(x<156){if(bluetoothView().audioPlaying)bluetoothToggleAudio();else bluetoothOpenAudio(currentAudio);}
-    else bluetoothCloseAudio();
-    drawAudio();return;
+  if(screen==Screen::Audio){
+    if(y>=128&&y<163&&bluetoothAudioDurationMs()&&bluetoothView().audioPlaying){audioScrub=true;audioResume=!bluetoothView().audioPaused;bluetoothSetPaused(true);audioScrubMs=uint64_t(constrain(x,16,304)-16)*bluetoothAudioDurationMs()/288;drawAudioTimeline();return;}
+    if(y>=168&&y<200){if(x<70)stepMusic(-1);else if(x<160){if(bluetoothView().audioPlaying)bluetoothToggleAudio();else startMusic(currentAudio);}else if(x<240){bluetoothCloseAudio();musicActive=false;}else stepMusic(1);drawAudio();return;}
+    if(y>=207&&y<235){if(x<94)shuffleMusic=!shuffleMusic;else if(x<177)repeatMusic=!repeatMusic;else if(x<221)audioSetVolume(max(0,int(audioVolume())-5));else if(x>=270)audioSetVolume(min(100,int(audioVolume())+5));drawAudio();return;}
   }
+
 }
 static int extrapolate(int raw0,int raw1,int p0,int p1,int edge) { return raw0+(raw1-raw0)*(edge-p0)/(p1-p0); }
 static void calibrationTap(const RawTouch &raw) {
@@ -688,6 +812,7 @@ static void calibrationTap(const RawTouch &raw) {
   saveTouchMap(m);if(calibrationFromSettings){calibrationFromSettings=false;changeScreen(Screen::Settings);}else changeScreen(Screen::Home);
 }
 void setup() {
+  randomSeed(micros());
   Serial.begin(115200);delay(100);Serial.println("Sunset OS " SUNSET_VERSION " booting");initBoard();initVideoSettings();audioInitVolume();sleepChoice=constrain(prefs.getUChar("screenSleep",3),0,4);clockSet=prefs.isKey("clock");clockBaseMinutes=constrain(prefs.getInt("clock",0),0,1439);clockBaseMs=millis();
 #if CYD_40
   Serial.println("Touch: reusing existing LCD SPI bus (no reinitialization)");
@@ -704,9 +829,14 @@ void setup() {
 }
 void loop() {
   bluetoothTick();
+  if(musicActive&&!bluetoothView().audioPlaying){
+    if(bluetoothAudioEnded()){bool more=repeatMusic||(musicQueue.size()>1&&(shuffleMusic||currentAudio!=musicQueue.back()));if(more&&(repeatMusic?startMusic(currentAudio):stepMusic(1))){if(screen==Screen::Audio)drawAudio();}else musicActive=false;}
+    else musicActive=false;
+  }
+  if(copying){tickCopy();if(digitalRead(0)==LOW&&copying){finishCopy(false,"Copy cancelled");bootDown=true;}}
   wifiSetPaused(screen==Screen::Player||screen==Screen::Bluetooth||screen==Screen::Audio||bluetoothView().enabled);
   wifiTick();
-  linkSetActivity(screen==Screen::Player?LinkActivity::Video:screen==Screen::Audio?LinkActivity::Audio:LinkActivity::Idle);
+  linkSetActivity(screen==Screen::Player?LinkActivity::Video:(screen==Screen::Audio||musicActive)?LinkActivity::Audio:LinkActivity::Idle);
   linkTick();
   const bool physicalDown=digitalRead(36)==LOW,boot=digitalRead(0)==LOW;
   if(screenSleeping){
@@ -718,7 +848,7 @@ void loop() {
     delay(15);return;
   }
   if(physicalDown||boot)lastActivity=millis();
-  bool activeWork=screen==Screen::Player||screen==Screen::Audio||screen==Screen::Calibrate||screen==Screen::WifiPassword;
+  bool activeWork=copying||screen==Screen::FileName||screen==Screen::Player||screen==Screen::Audio||screen==Screen::Calibrate||screen==Screen::WifiPassword;
   if(!activeWork){auto idleWifi=wifiView();auto idleBt=bluetoothView();
     activeWork=idleBt.scanning||idleBt.connecting||idleWifi.state==WifiState::Scanning||idleWifi.state==WifiState::Connecting||
       linkView().testing||linkScanView().status==ScanStatus::Scanning;}
@@ -752,7 +882,7 @@ void loop() {
     lastBtDraw=millis();
     if(changed){if(screen==Screen::Bluetooth)drawBluetooth();else drawAudio();}
   }
-  if(boot&&!bootDown){
+  if(boot&&!bootDown&&!copying){
     if(screen==Screen::Calibrate){calibrationFromSettings=false;changeScreen(Screen::Home);}
     else if(screen==Screen::Home){calibrationFromSettings=false;changeScreen(Screen::Calibrate);}
     else changeScreen(Screen::Home);
@@ -778,8 +908,11 @@ void loop() {
       else if(screen==Screen::Quick&&shadeStartY-y>=25){shadeTracking=false;changeScreen(Screen::Home);}
     }
   }
+  if(screen==Screen::Audio&&audioScrub&&physicalDown&&millis()-lastScrubRead>=40){lastScrubRead=millis();if(readRawTouch(raw)){int x,y;mapTouch(raw,x,y);audioScrubMs=uint64_t(constrain(x,16,304)-16)*bluetoothAudioDurationMs()/288;drawAudioTimeline();}}
+  if(screen==Screen::Audio&&!audioScrub&&millis()-lastAudioDraw>=500)drawAudioTimeline();
   if(screen==Screen::Player&&scrubbing&&physicalDown&&millis()-lastScrubRead>=40){lastScrubRead=millis();if(readRawTouch(raw)){int x,y;mapTouch(raw,x,y);updateScrub(x);}}
   if(!physicalDown){
+    if(screen==Screen::Audio&&audioScrub){audioScrub=false;bluetoothSeekAudio(audioScrubMs,audioResume);drawAudio();}
     touchDown=false;
     if(shadeTracking){shadeTracking=false;if(screen==Screen::Home)changeScreen(Screen::Quick);}
     if(screen==Screen::Player&&scrubbing){scrubbing=false;seekVideo(scrubFrame,resumeAfterScrub);lastControlAction=millis();drawPlayerOverlay();}
@@ -790,7 +923,7 @@ void loop() {
   }
   if((screen==Screen::Clock||screen==Screen::Home||screen==Screen::Quick)&&millis()-lastClock>500){
     lastClock=millis();static int lastMinute=-1;static bool lastNetTime=false;
-    if(screen==Screen::Home){if(homeSignature()!=lastHomeSignature)drawStatusBar();}
+    if(screen==Screen::Home){if(homeSignature()!=lastHomeSignature){if((homeSignature()^lastHomeSignature)&(1UL<<23))drawHome();else drawStatusBar();}}
     else if(screen==Screen::Quick){if(controlSignature()!=quickSignature)drawQuick();}
     else{int m=timeMinutes();bool netTime=wifiView().timeValid;if(m!=lastMinute||netTime!=lastNetTime){lastMinute=m;lastNetTime=netTime;drawClock();}}
   }

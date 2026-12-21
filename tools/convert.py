@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare silent, aspect-preserving video for CYD Media OS."""
+"""Prepare aspect-preserving video for CYD Media OS."""
 import argparse
 import pathlib
 import shutil
@@ -84,6 +84,7 @@ def main():
     parser.add_argument('output', type=pathlib.Path, help='Destination .mjpeg file')
     parser.add_argument('--fps', type=int, choices=(15, 24), default=15, help='Frames per second (default: 15)')
     parser.add_argument('--size', choices=('screen', 'smooth'), default='screen', help='Maximum screen coverage or smaller 320x240 performance profile')
+    parser.add_argument('--audio', action='store_true', help='Create synchronized Bluetooth PCM sidecar if source has sound')
     parser.add_argument('--quality', type=int, choices=range(5, 16), default=9)
     parser.add_argument('--ffmpeg', default='ffmpeg', help='Path to FFmpeg executable')
     args = parser.parse_args()
@@ -91,7 +92,7 @@ def main():
         parser.error('Input file does not exist')
     if args.output.suffix.lower() != '.mjpeg':
         parser.error('Output must end in .mjpeg')
-    if any(p.exists() for p in (args.output, args.output.with_suffix('.fps'), args.output.with_suffix('.idx'))):
+    if any(p.exists() for p in (args.output, args.output.with_suffix('.fps'), args.output.with_suffix('.idx'), args.output.with_suffix('.audio.pcm'))):
         parser.error('Output or a sidecar already exists; choose a new filename')
     if not args.output.parent.is_dir():
         parser.error('Output folder does not exist')
@@ -101,7 +102,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         staged = pathlib.Path(tmp) / 'video.mjpeg'
         command = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-i', str(args.source), '-an',
-                   '-vf', video_filter(args.fps, args.size),
+                   '-vf', video_filter(args.fps, args.size).replace(f"fps={args.fps},", f"fps={args.fps}:start_time=0,") if args.audio else video_filter(args.fps,args.size),
                    '-c:v', 'mjpeg', '-threads', '1', '-pix_fmt', 'yuvj420p', '-q:v', str(args.quality), '-f', 'mjpeg', str(staged)]
         try:
             subprocess.run(command, check=True)
@@ -117,10 +118,30 @@ def main():
             parser.exit(1, f'{exc}; try increasing --quality number\n')
         if frames == 0:
             parser.exit(1, 'Empty video stream\n')
+        staged_audio = pathlib.Path(tmp) / 'video.audio.pcm'
+        if args.audio:
+            probe = subprocess.run([ffmpeg, '-hide_banner', '-i', str(args.source)], capture_output=True, text=True, errors='replace')
+            if 'Audio:' in probe.stderr:
+                seconds = frames / args.fps
+                length = round(seconds * 44100) * 4
+                if length > 0xffffffff:
+                    parser.exit(1, 'Audio exceeds the FAT32 file limit; split the video.\n')
+                audio_cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-i', str(args.source),
+                             '-map', '0:a:0', '-vn', '-af', 'aresample=44100:async=1:first_pts=0,apad',
+                             '-t', f'{seconds:.9f}', '-ac', '2', '-ar', '44100', '-f', 's16le', str(staged_audio)]
+                try:
+                    subprocess.run(audio_cmd, check=True)
+                    with staged_audio.open('r+b') as f:
+                        f.truncate(length)
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    parser.exit(1, f'Audio conversion failed: {exc}\n')
         # Exclusive creation prevents unintentionally overwriting existing media.
         owned = []
         try:
-            for target, source in ((args.output, staged), (args.output.with_suffix('.idx'), staged_index)):
+            pairs = [(args.output, staged), (args.output.with_suffix('.idx'), staged_index)]
+            if staged_audio.exists():
+                pairs.append((args.output.with_suffix('.audio.pcm'), staged_audio))
+            for target, source in pairs:
                 with target.open('xb') as out:
                     owned.append(target)
                     with source.open('rb') as src:
@@ -132,7 +153,7 @@ def main():
             for target in owned:
                 target.unlink(missing_ok=True)
             parser.exit(1, f'Unable to save output: {exc}\n')
-    print(f'Converted {frames} frames to {args.output}; copy .mjpeg, .fps and .idx to /videos on the SD card.')
+    print(f'Converted {frames} frames to {args.output}; copy all generated files (including .audio.pcm if present) to /videos on the SD card.')
 
 
 if __name__ == '__main__':

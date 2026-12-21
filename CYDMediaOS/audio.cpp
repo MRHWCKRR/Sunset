@@ -1,4 +1,5 @@
 #include "audio.hpp"
+#include "mp3_stream.hpp"
 #include <atomic>
 namespace { std::atomic<uint32_t> volumePercent{25}; }
 void audioInitVolume(){volumePercent.store(constrain(prefs.getUChar("volume",25),0,100));}
@@ -27,7 +28,8 @@ void audioSetVolume(uint8_t value){value=min(uint8_t(100),value);volumePercent.s
 #if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BLUEDROID_ENABLED) && defined(CONFIG_BT_CLASSIC_ENABLED)
 namespace {
 constexpr uint8_t MAX_DEVICES=16;
-constexpr size_t RING_SIZE=32768;
+constexpr size_t RING_SIZE=24576;
+constexpr uint32_t PCM_BYTES_PER_SECOND=176400;
 constexpr uint32_t SAMPLE_RATE=44100;
 portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
 HeadphoneDevice devices[MAX_DEVICES]{};
@@ -37,6 +39,8 @@ bool audioPlaying=false,audioPaused=false,atEnd=false;
 char status[64]="Bluetooth off";
 uint32_t toneRemaining=0,tonePhase=0,lastCheck=0,connectStarted=0;
 File audioFile;
+uint32_t dataStart=0,dataSize=0,readBytes=0,playedBytes=0;
+bool completed=false,mp3Mode=false;
 uint8_t *ring=nullptr;
 size_t head=0,tail=0,queued=0;
 static void setStatus(const char *s){strncpy(status,s,sizeof(status)-1);status[sizeof(status)-1]=0;}
@@ -120,7 +124,7 @@ static int32_t pcmCallback(uint8_t *data,int32_t len){
     size_t take=min(size_t(len)&~size_t(3),queued);
     size_t a=min(take,RING_SIZE-tail);
     memcpy(data,ring+tail,a);memcpy(data+a,ring,take-a);
-    tail=(tail+take)%RING_SIZE;queued-=take;
+    tail=(tail+take)%RING_SIZE;queued-=take;playedBytes+=take;
   }
   portEXIT_CRITICAL(&mux);
   const int gain=volumePercent.load();
@@ -220,26 +224,64 @@ void bluetoothTestTone(){
 }
 void bluetoothCloseAudio(){
   portENTER_CRITICAL(&mux);
-  audioPlaying=false;audioPaused=false;atEnd=false;head=tail=queued=0;
+  audioPlaying=false;audioPaused=false;atEnd=false;head=tail=queued=0;playedBytes=0;completed=false;
   uint8_t *old=ring;ring=nullptr;toneRemaining=0;
   portEXIT_CRITICAL(&mux);
-  if(audioFile)audioFile.close();
+  mp3Close();mp3Mode=false;if(audioFile)audioFile.close();
   free(old);
 }
-bool bluetoothOpenAudio(const String &path){
+static uint32_t le32audio(const uint8_t *p){return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;}
+static uint16_t le16audio(const uint8_t *p){return uint16_t(p[0])|uint16_t(p[1])<<8;}
+static bool audioData(const String &path){
+  dataStart=0;dataSize=audioFile.size();
+  String ext=path;ext.toLowerCase();
+  if(ext.endsWith(".mp3")){mp3Mode=mp3Open(audioFile,dataSize);return mp3Mode;}
+  if(ext.endsWith(".wav")){
+    uint8_t h[16];if(audioFile.read(h,12)!=12||memcmp(h,"RIFF",4)||memcmp(h+8,"WAVE",4))return false;
+    bool fmt=false,found=false;uint32_t end=min(uint32_t(audioFile.size()),le32audio(h+4)>UINT32_MAX-8?UINT32_MAX:le32audio(h+4)+8);
+    for(uint32_t at=12;at<=end&&end-at>=8;){
+      if(!audioFile.seek(at)||audioFile.read(h,8)!=8)return false;
+      uint32_t n=le32audio(h+4),body=at+8;
+      if(n>end-body)return false;
+      if(!memcmp(h,"fmt ",4)){
+        if(n<16||audioFile.read(h,16)!=16)return false;
+        fmt=le16audio(h)==1&&le16audio(h+2)==2&&le32audio(h+4)==44100&&le16audio(h+12)==4&&le16audio(h+14)==16;
+      }else if(!memcmp(h,"data",4)){dataStart=body;dataSize=n;found=true;}
+      if(fmt&&found)break;
+      if(n==UINT32_MAX||n+(n&1)>end-body)break;
+      at=body+n+(n&1);
+    }
+    if(!fmt||!found)return false;
+  }else if(!ext.endsWith(".pcm"))return false;
+  return dataSize>=4&&dataSize%4==0&&audioFile.seek(dataStart);
+}
+bool bluetoothOpenAudio(const String &path,bool paused){
   bluetoothCloseAudio();
   if(!bluetoothView().connected||!sdReady)return false;
   audioFile=SD.open(path);
-  if(!audioFile||audioFile.isDirectory()||audioFile.size()<4||audioFile.size()%4){if(audioFile)audioFile.close();return false;}
+  if(!audioFile||audioFile.isDirectory()||audioFile.size()>UINT32_MAX||!audioData(path)){if(audioFile)audioFile.close();dataSize=0;return false;}
   uint8_t *p=(uint8_t*)malloc(RING_SIZE);
-  if(!p){audioFile.close();return false;}
+  if(!p){bluetoothCloseAudio();dataSize=0;return false;}
+  readBytes=0;
   portENTER_CRITICAL(&mux);ring=p;audioPlaying=true;audioPaused=true;portEXIT_CRITICAL(&mux);
-  for(size_t i=0;i<RING_SIZE/2048;++i)bluetoothTick();
-  portENTER_CRITICAL(&mux);audioPaused=false;portEXIT_CRITICAL(&mux);
+  bluetoothTick();
+  bluetoothSetPaused(paused);
   return true;
 }
-void bluetoothToggleAudio(){
-  portENTER_CRITICAL(&mux);if(audioPlaying)audioPaused=!audioPaused;portEXIT_CRITICAL(&mux);
+void bluetoothSetPaused(bool paused){
+  portENTER_CRITICAL(&mux);if(audioPlaying)audioPaused=paused;portEXIT_CRITICAL(&mux);
+}
+void bluetoothToggleAudio(){bluetoothSetPaused(!bluetoothView().audioPaused);}
+uint32_t bluetoothAudioPositionMs(){portENTER_CRITICAL(&mux);uint32_t n=playedBytes;portEXIT_CRITICAL(&mux);return uint64_t(n)*1000/PCM_BYTES_PER_SECOND;}
+uint32_t bluetoothAudioDurationMs(){return uint64_t(dataSize)*1000/PCM_BYTES_PER_SECOND;}
+bool bluetoothAudioEnded(){return completed;}
+bool bluetoothSeekAudio(uint32_t ms,bool resume){
+  if(!audioFile||!ring)return false;
+  uint32_t at=min(uint64_t(dataSize-4),uint64_t(ms)*PCM_BYTES_PER_SECOND/1000)&~uint32_t(3);
+  bluetoothSetPaused(true);
+  if(!(mp3Mode?mp3Seek(at):audioFile.seek(dataStart+at))){bluetoothCloseAudio();return false;}
+  portENTER_CRITICAL(&mux);head=tail=queued=0;playedBytes=at;audioPlaying=true;portEXIT_CRITICAL(&mux);
+  readBytes=at;atEnd=false;completed=false;bluetoothTick();bluetoothSetPaused(!resume);return true;
 }
 void bluetoothTick(){
   auto v=bluetoothView();
@@ -260,21 +302,28 @@ void bluetoothTick(){
   }
   if(v.connected&&!v.streaming&&millis()-lastCheck>=1000){lastCheck=millis();esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);}
   if(audioFile){
-    if(!v.connected||!v.audioPlaying){bluetoothCloseAudio();return;}
-    uint8_t tmp[2048];size_t space;
-    portENTER_CRITICAL(&mux);space=RING_SIZE-queued;portEXIT_CRITICAL(&mux);
-    if(!atEnd&&space>=sizeof(tmp)){
-      size_t n=audioFile.read(tmp,sizeof(tmp));n&=~size_t(3);
-
+    if(!v.connected){bluetoothCloseAudio();return;}
+    if(!v.audioPlaying)return;
+    uint8_t tmp[2048];
+    // Fill the ring in a single tick; one 2 KiB read per video frame
+    // cannot supply a 176.4 KB/s stereo PCM stream.
+    for(size_t i=0;i<RING_SIZE/sizeof(tmp)&&!atEnd;++i){
+      size_t space;
+      portENTER_CRITICAL(&mux);space=RING_SIZE-queued;portEXIT_CRITICAL(&mux);
+      if(space<sizeof(tmp)&&space<dataSize-readBytes)break;
+      size_t want=min(sizeof(tmp),size_t(dataSize-readBytes));
+      if(!want){atEnd=true;break;}
+      size_t n=mp3Mode?mp3Read(tmp,want):audioFile.read(tmp,want);if(n>want)n=0;n&=~size_t(3);
       portENTER_CRITICAL(&mux);
       if(ring&&audioPlaying){
         size_t a=min(n,RING_SIZE-head);memcpy(ring+head,tmp,a);memcpy(ring,tmp+a,n-a);head=(head+n)%RING_SIZE;queued+=n;
       }
       portEXIT_CRITICAL(&mux);
-      if(n<sizeof(tmp))atEnd=true;
+      readBytes+=n;if(n<want||readBytes>=dataSize)atEnd=true;
     }
     portENTER_CRITICAL(&mux);bool done=atEnd&&!queued;portEXIT_CRITICAL(&mux);
-    if(done)bluetoothCloseAudio();
+    if(done){portENTER_CRITICAL(&mux);audioPlaying=false;audioPaused=false;completed=playedBytes>=dataSize;portEXIT_CRITICAL(&mux);}
+
   }
 }
 #else
@@ -285,7 +334,12 @@ void bluetoothConnect(uint8_t){}
 void bluetoothDisconnect(){}
 void bluetoothTestTone(){}
 void bluetoothTick(){}
-bool bluetoothOpenAudio(const String &){return false;}
+bool bluetoothOpenAudio(const String &,bool){return false;}
+void bluetoothSetPaused(bool){}
+uint32_t bluetoothAudioPositionMs(){return 0;}
+uint32_t bluetoothAudioDurationMs(){return 0;}
+bool bluetoothAudioEnded(){return false;}
+bool bluetoothSeekAudio(uint32_t,bool){return false;}
 void bluetoothCloseAudio(){}
 void bluetoothToggleAudio(){}
 #endif

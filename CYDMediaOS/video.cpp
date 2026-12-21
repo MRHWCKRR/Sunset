@@ -1,3 +1,4 @@
+#include "audio.hpp"
 #include "video.hpp"
 #include "playback_clock.hpp"
 #include "video_strips.hpp"
@@ -20,6 +21,25 @@ static uint32_t windowStart=0,windowLen=0,videoBytes=0,indexBytes=0;
 static uint8_t input[2048];
 static size_t pos = 0, used = 0, lastLen = 0;
 static PlaybackClock mediaClock;
+static bool videoAudio=false;
+static String audioSidecar;
+static uint32_t audioLastFrame=0,audioStartFrame=0;
+static uint16_t audioDelayMs=0;
+uint16_t videoAudioDelay(){return audioDelayMs;}
+void cycleVideoAudioDelay(){audioDelayMs=(audioDelayMs+50)%450;prefs.putUShort("avDelay",audioDelayMs);}
+bool videoHasAudio(){return videoAudio;}
+static uint32_t currentFrameClock(uint32_t now){
+  if(videoAudio){
+    auto v=bluetoothView();
+    if(v.connected&&(v.audioPlaying||bluetoothAudioEnded())){
+      uint32_t ms=bluetoothAudioPositionMs();
+      audioLastFrame=max(audioStartFrame,uint32_t(uint64_t(ms>audioDelayMs?ms-audioDelayMs:0)*videoFps/1000));
+      if(!bluetoothAudioEnded())return audioLastFrame;
+    }
+    videoAudio=false;bluetoothCloseAudio();mediaClock.start(audioLastFrame,videoFps,now,playback==Playback::Playing);
+  }
+  return mediaClock.frame(now);
+}
 static uint32_t droppedFrames=0, renderedFrames=0, lastTimingLog=0;
 static uint32_t indexCacheStart=0, indexCacheCount=0;
 static uint8_t indexCache[512];
@@ -104,7 +124,7 @@ void cycleVideoMode(){
   estimatedDrawUs=50000;
   resetSample(true);clearVideoMargins();redrawVideo();
 }
-void initVideoSettings(){videoSpeed=min(uint8_t(3),prefs.getUChar("lcdSpeed",defaultVideoSpeed));}
+void initVideoSettings(){audioDelayMs=min(uint16_t(400),prefs.getUShort("avDelay",0));videoSpeed=min(uint8_t(3),prefs.getUChar("lcdSpeed",defaultVideoSpeed));}
 void cycleVideoSpeed(){
   drainPrefetch();estimatedDrawUs=50000;
   videoSpeed=(videoSpeed+1)%(sizeof(videoClocks)/sizeof(videoClocks[0]));
@@ -232,6 +252,7 @@ static void startPrefetch(uint32_t target){
   prefetchTarget=target;readPending=true;xSemaphoreGive(readRequest);
 }
 void closeVideo() {
+  if(videoAudio)bluetoothCloseAudio();videoAudio=false;audioSidecar="";
   drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;prefetchDisabled=false;indexedVideo=false;estimatedDrawUs=50000;
   free(readWindow);readWindow=nullptr;windowStart=windowLen=videoBytes=indexBytes=0;
   releaseVideoStrips();stripFailed=turboFailed=boostFailed=false;
@@ -315,7 +336,7 @@ static bool jpegDimensions(const uint8_t *data,size_t len,int &w,int &h){
   return false;
 }
 bool openVideo(const String &path,IndexProgress progress) {
-  closeVideo();videoError="";
+  closeVideo();bluetoothCloseAudio();videoError="";
   if(!sdReady){fail("SD card unavailable");return false;}
   String stem=path.substring(0,path.lastIndexOf('.'));
   File rate=SD.open(stem+".fps");videoFps=15;
@@ -339,7 +360,16 @@ bool openVideo(const String &path,IndexProgress progress) {
   if(!indexedVideo&&!jump(0)){fail("Cannot rewind video");return false;}
   setVideoPortrait(sourceHeight>sourceWidth);
   Serial.printf("Video: %u frames at %u fps, %dx%d (%s)\n",totalFrames,videoFps,sourceWidth,sourceHeight,videoPortrait?"portrait":"landscape");
-  tft.setDisplayClock(videoClocks[videoSpeed]);tft.fillScreen(TFT_BLACK);mediaClock.start(0,videoFps,millis());lastTimingLog=millis();resetSample(true);playback=Playback::Playing;return true;
+  audioSidecar=stem+".audio.pcm";audioLastFrame=audioStartFrame=0;
+  if(bluetoothView().connected&&SD.exists(audioSidecar)){
+    // Bluetooth consumes substantial heap; prefer one JPEG buffer and
+    // synchronous SD reads when audio is enabled.
+    free(readWindow);readWindow=nullptr;windowLen=0;
+    videoAudio=bluetoothOpenAudio(audioSidecar,true);
+    prefetchDisabled=videoAudio;
+    Serial.printf("Video: Bluetooth sidecar %s, free heap %u\n",videoAudio?"ready":"unavailable",ESP.getFreeHeap());
+  }
+  tft.setDisplayClock(videoClocks[videoSpeed]);tft.fillScreen(TFT_BLACK);mediaClock.start(0,videoFps,millis());if(videoAudio)bluetoothSetPaused(false);lastTimingLog=millis();resetSample(true);playback=Playback::Playing;return true;
 }
 bool redrawVideo() {
   latestStripTiming=StripTiming{};
@@ -376,13 +406,13 @@ void setVideoOverlay(bool visible) {
   else{clearVideoMargins();if(file)applyVideoClock();redrawVideo();resetSample(false);}
 }
 void setPaused(bool paused) {
-  if(paused&&playback==Playback::Playing){mediaClock.pause(millis());drainPrefetch();playback=Playback::Paused;}
-  if(!paused&&playback==Playback::Paused){mediaClock.resume(millis());playback=Playback::Playing;resetSample(false);}
+  if(paused&&playback==Playback::Playing){mediaClock.pause(millis());if(videoAudio)bluetoothSetPaused(true);drainPrefetch();playback=Playback::Paused;}
+  if(!paused&&playback==Playback::Paused){mediaClock.resume(millis());if(videoAudio)bluetoothSetPaused(false);playback=Playback::Playing;resetSample(false);}
 }
 uint32_t videoPositionFrame(){
   if(playback==Playback::Ended)return totalFrames;
   if(playback==Playback::Idle||playback==Playback::Error)return 0;
-  uint32_t at=mediaClock.frame(millis());return totalFrames?min(at,totalFrames):at;
+  uint32_t at=currentFrameClock(millis());return totalFrames?min(at,totalFrames):at;
 }
 bool canSeekVideo(){return totalFrames && (indexedVideo || legacyCount);}
 bool seekVideo(uint32_t target,bool resume) {
@@ -403,18 +433,23 @@ bool seekVideo(uint32_t target,bool resume) {
   if(len<=0){fail("Seek frame invalid");return false;}
   lastLen=len;frameCount=target+1;
   if(!redrawVideo()){fail("JPEG decode failed");return false;}
+  if(!videoAudio&&bluetoothView().connected&&audioSidecar.length()&&SD.exists(audioSidecar)){
+    drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;free(readWindow);readWindow=nullptr;windowLen=0;
+    videoAudio=bluetoothOpenAudio(audioSidecar,true);prefetchDisabled=videoAudio;
+  }
+  if(videoAudio){audioLastFrame=audioStartFrame=target;if(!bluetoothSeekAudio(uint64_t(target)*1000/videoFps,resume)){bluetoothCloseAudio();videoAudio=false;}}
   mediaClock.start(target,videoFps,millis(),resume);playback=resume?Playback::Playing:Playback::Paused;resetSample(false);
   return true;
 }
 static void finishVideo(){
   drainPrefetch();
   if(!totalFrames)totalFrames=frameCount;
-  mediaClock.pause(millis());playback=Playback::Ended;videoError="End of video";
+  mediaClock.pause(millis());if(videoAudio){bluetoothCloseAudio();videoAudio=false;}playback=Playback::Ended;videoError="End of video";
   Serial.printf("Video: playback ended; rendered %u, skipped %u frames\n",renderedFrames,droppedFrames);
 }
 bool tickVideo() {
   if(playback!=Playback::Playing)return false;
-  uint32_t now=millis(), due=mediaClock.frame(now);
+  uint32_t now=millis(), due=currentFrameClock(now);
   if(totalFrames&&frameCount>=totalFrames){if(due>=totalFrames){finishVideo();return true;}return false;}
   uint32_t target=totalFrames?min(due,totalFrames-1):due;
   if(target<frameCount)return false;
@@ -473,7 +508,7 @@ bool tickVideo() {
   if(!indexedVideo)actualReadUs=waitTime;
   // Estimate when the current draw will finish. Read that frame in parallel
   // on the other core; bias slightly early to avoid waiting for a future frame.
-  if(indexedVideo&&frameCount<totalFrames&&parallelMode()&&!overlay){
+  if(indexedVideo&&frameCount<totalFrames&&parallelMode()&&!overlay&&!videoAudio){
     uint32_t leadMs=estimatedDrawUs/1000;
     uint32_t next=max(frameCount,mediaClock.frame(millis()+(leadMs>4?leadMs-4:0)));
     startPrefetch(min(next,totalFrames-1));
@@ -484,8 +519,8 @@ bool tickVideo() {
   if(parallelMode()&&!overlay)estimatedDrawUs=(estimatedDrawUs*3+min(drawTime,uint32_t(200000)))/4;
   ++renderedFrames;sampleFrame(actualReadUs,waitTime,drawTime,prefetched,timing);
   if(millis()-lastTimingLog>=5000){
-    lastTimingLog=millis();Serial.printf("Video: %s / %s, full-frame %u.%u FPS (source %u), clock frame %u, next %u, rendered %u, skipped %u\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,videoFps,mediaClock.frame(lastTimingLog),frameCount,renderedFrames,droppedFrames);
+    lastTimingLog=millis();Serial.printf("Video: %s / %s, full-frame %u.%u FPS (source %u), clock frame %u, next %u, rendered %u, skipped %u\n",videoModeLabel(),videoSpeedLabel(),measuredFps/10,measuredFps%10,videoFps,currentFrameClock(lastTimingLog),frameCount,renderedFrames,droppedFrames);
   }
-  if(totalFrames&&frameCount>=totalFrames&&mediaClock.frame(millis())>=totalFrames)finishVideo();
+  if(totalFrames&&frameCount>=totalFrames&&currentFrameClock(millis())>=totalFrames)finishVideo();
   return true;
 }

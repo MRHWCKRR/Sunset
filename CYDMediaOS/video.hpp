@@ -24,3 +24,7 @@ void setVideoOverlay(bool visible);
 bool redrawVideo();
 bool canSeekVideo();
 bool seekVideo(uint32_t target, bool resume);
+
+uint16_t videoAudioDelay();
+void cycleVideoAudioDelay();
+bool videoHasAudio();
