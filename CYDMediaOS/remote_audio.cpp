@@ -89,7 +89,7 @@ void remoteTick(bool selected){
   uint32_t now=millis();
   if(!linkCanAudio()){if(active)remoteClose();lastStatus=0;state=BluetoothView{};return;}
   if(!selected&&!active)return;
-  if(now-lastPoll>=45){
+  if(now-lastPoll>=(active?45U:(state.scanning||state.connecting?200U:350U))){
     uint8_t b[]={uint8_t(active?255:page),audioVolume()};
     if(linkAudioWritable(sizeof(b))&&linkAudioSend(POLL,b,sizeof(b)))lastPoll=now;
   }

@@ -2,6 +2,7 @@
 #include "video.hpp"
 #include "playback_clock.hpp"
 #include "video_strips.hpp"
+#include "sunset_link.hpp"
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -18,7 +19,7 @@ static constexpr uint32_t INDEX_HEADER = 16, LEGACY_CAP = 2048;
 static uint32_t legacyOffsets[LEGACY_CAP], legacyCount = 0, legacyStride = 16;
 static uint8_t *frame = nullptr;
 static size_t frameCapacity=0;
-static bool memoryLimited=false,frameMemoryFailed=false;
+static bool memoryLimited=false,frameMemoryFailed=false,compactBuffers=false;
 // Keep the 64 KiB format limit, but allocate only the JPEG bytes we need.
 static bool ensureFrameCapacity(size_t needed){
   if(needed<=frameCapacity)return true;
@@ -222,6 +223,7 @@ static int readIndexedFrame(uint32_t target,uint8_t *dest,ReadTiming &timing){
   if(end<=begin||end-begin<4||end-begin>FRAME_MAX)return -1;
   size_t len=end-begin;
   if(dest==frame){if(!ensureFrameCapacity(len))return -1;dest=frame;}
+  else if(compactBuffers&&len>frameCapacity)return -1;
   if(!readIndexedBytes(begin,dest,len,timing)||dest[0]!=0xff||dest[1]!=0xd8||dest[len-2]!=0xff||dest[len-1]!=0xd9)return -1;
   return int(len);
 }
@@ -246,7 +248,18 @@ static bool preparePrefetch(){
   return false;
 #else
   if(memoryLimited||prefetchDisabled||!indexedVideo||!parallelMode()||overlay)return false;
-  if(!prefetchBuffer)prefetchBuffer=static_cast<uint8_t*>(malloc(FRAME_MAX));
+  // When Link is enabled, reserve the actual maximum indexed JPEG length
+  // for each buffer instead of two 64 KiB allocations. Let the first fast
+  // render allocate its decoder and DMA strips before the worker competes.
+  if(compactBuffers&&!prefetchBuffer){
+    if(!latestStripTiming.fast)return false;
+    if(ESP.getFreeHeap()<frameCapacity+12288){prefetchDisabled=true;Serial.println("Video: compact prefetch skipped (heap reserve)");return false;}
+  }
+  if(!prefetchBuffer){
+    size_t capacity=compactBuffers?frameCapacity:FRAME_MAX;
+    prefetchBuffer=static_cast<uint8_t*>(malloc(capacity));
+    if(prefetchBuffer&&compactBuffers)Serial.printf("Video: compact prefetch %u bytes, heap %u\n",(unsigned)capacity,ESP.getFreeHeap());
+  }
   if(!prefetchBuffer){prefetchDisabled=true;Serial.println("Video: prefetch unavailable (memory)");return false;}
   if(!readRequest){
     readRequest=xSemaphoreCreateBinary();readReady=xSemaphoreCreateBinary();
@@ -268,9 +281,9 @@ void closeVideo() {
   if(videoAudio)bluetoothCloseAudio();videoAudio=false;audioSidecar="";
   drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;prefetchDisabled=false;indexedVideo=false;estimatedDrawUs=50000;
   free(readWindow);readWindow=nullptr;windowStart=windowLen=videoBytes=indexBytes=0;
-  releaseVideoStrips();stripFailed=turboFailed=boostFailed=false;
+  releaseVideoStrips();stripFailed=turboFailed=boostFailed=false;latestStripTiming=StripTiming{};
   if(file)file.close(); if(seekIndex)seekIndex.close();
-  free(frame); frame=nullptr;frameCapacity=0;memoryLimited=frameMemoryFailed=false; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
+  free(frame); frame=nullptr;frameCapacity=0;memoryLimited=frameMemoryFailed=compactBuffers=false; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
   indexCacheCount=0;droppedFrames=renderedFrames=0;mediaClock.start(0,15,millis(),false);
   playback=Playback::Idle; overlay=false; tft.clearClipRect();
   // User-selected playback clock persists; menus still use the safe bus clock.
@@ -359,10 +372,11 @@ bool openVideo(const String &path,IndexProgress progress) {
   if(!file||file.isDirectory()||!file.size()||file.size()>UINT32_MAX){fail("Cannot open video");return false;}
   videoBytes=uint32_t(file.size());
   memoryLimited=audioLocalBluetoothEnabled();
-  if(!memoryLimited&&!ensureFrameCapacity(FRAME_MAX)){memoryLimited=true;frameMemoryFailed=false;}
+  compactBuffers=linkView().enabled;
+  if(!memoryLimited&&!compactBuffers&&!ensureFrameCapacity(FRAME_MAX)){memoryLimited=true;frameMemoryFailed=false;}
   prefetchDisabled=memoryLimited;
   indexedVideo=openIndex(stem+".idx");
-  if(indexedVideo&&memoryLimited){
+  if(indexedVideo&&(memoryLimited||compactBuffers)){
     // Measure the largest indexed frame up front, so audio cannot fragment
     // the heap before a larger frame is encountered later in playback.
     uint32_t previous=0,next=0;size_t largest=0;
@@ -370,11 +384,11 @@ bool openVideo(const String &path,IndexProgress progress) {
       next=videoBytes;
       if((i+1<totalFrames&&!indexOffset(i+1,next))||next<=previous||next-previous<4||next-previous>FRAME_MAX){fail("Invalid video index");return false;}
       largest=max(largest,size_t(next-previous));previous=next;
-      if(i%128==0)delay(1);
+      if(i%128==0){bluetoothTick();linkTick();delay(1);}
     }
     if(!ensureFrameCapacity(largest)){fail("JPEG too large for available RAM");return false;}
   }
-  if(indexedVideo&&!memoryLimited){readWindow=static_cast<uint8_t*>(malloc(WINDOW_SIZE));Serial.printf("Video: sequential cache %u bytes\n",readWindow?(unsigned)WINDOW_SIZE:0);}
+  if(indexedVideo&&!memoryLimited&&(!compactBuffers||!boostMode())){readWindow=static_cast<uint8_t*>(malloc(WINDOW_SIZE));Serial.printf("Video: sequential cache %u bytes\n",readWindow?(unsigned)WINDOW_SIZE:0);}
   if(!indexedVideo){
     Serial.println("Video: building legacy seek index");
     if(!buildLegacy(progress))Serial.println("Video: legacy seeking unavailable");
@@ -388,6 +402,7 @@ bool openVideo(const String &path,IndexProgress progress) {
   }
   if(!indexedVideo&&!jump(0)){fail("Cannot rewind video");return false;}
   Serial.printf("Video: %s memory mode, JPEG buffer %u bytes, heap %u, largest %u\n",memoryLimited?"reduced":"normal",(unsigned)frameCapacity,ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+  if(compactBuffers)Serial.printf("Video: Link compact buffers enabled, JPEG capacity %u, cache %u, heap %u\n",(unsigned)frameCapacity,readWindow?(unsigned)WINDOW_SIZE:0,ESP.getFreeHeap());
   setVideoPortrait(sourceHeight>sourceWidth);
   Serial.printf("Video: %u frames at %u fps, %dx%d (%s)\n",totalFrames,videoFps,sourceWidth,sourceHeight,videoPortrait?"portrait":"landscape");
   audioSidecar=stem+".audio.pcm";audioLastFrame=audioStartFrame=0;

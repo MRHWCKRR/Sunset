@@ -1,3 +1,15 @@
+## Sunset 0.4.1 — Link video memory optimization
+
+CYD-only firmware update; the 0.4.0 SunsetLink helper is compatible and does
+not need reflashing. The user benchmark showed that enabling Link caused
+JPEGDEC to fall back to the original decoder (12.1 to 8.9 FPS, silent portrait
+video). With Link enabled, indexed playback now sizes JPEG buffers using the
+largest indexed frame, skips the unused Best-mode sequential cache, and
+prioritizes the fast decoder and DMA strips before optional prefetch.
+Idle Bluetooth status polling is reduced without changing active audio polling.
+New serial diagnostics distinguish decoder allocation and decode failures.
+Actual FPS improvement requires hardware validation.
+
 ## Sunset 0.4.0 â€” optional Link audio (experimental)
 
 The CYD remains the player, SD-card host and screen driver. The optional

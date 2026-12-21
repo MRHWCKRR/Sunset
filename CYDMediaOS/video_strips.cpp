@@ -139,8 +139,14 @@ bool drawTurboScaled(const uint8_t *jpeg,size_t length,int x,int y,int width,int
   if(buffers&&allocatedPixels!=pixels)releaseVideoStrips();
   if(!buffers){buffers=static_cast<uint16_t*>(heap_caps_malloc(pixels*2*sizeof(uint16_t),MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));if(buffers)allocatedPixels=pixels;}
   if(!fastDecoder)fastDecoder=new(std::nothrow) JPEGDEC;
-  if(!fastDecoder||!buffers)return false;
-  if(!fastDecoder->openRAM(const_cast<uint8_t*>(jpeg),int(length),outputTurbo))return false;
+  if(!fastDecoder||!buffers){
+    Serial.printf("JPEGDEC: allocation unavailable (decoder %u bytes, strips %u bytes, decoder=%u strips=%u), heap %u, largest %u, DMA largest %u\n",
+      (unsigned)sizeof(JPEGDEC),(unsigned)(pixels*2*sizeof(uint16_t)),fastDecoder!=nullptr,buffers!=nullptr,ESP.getFreeHeap(),
+      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
+    return false;
+  }
+  if(!fastDecoder->openRAM(const_cast<uint8_t*>(jpeg),int(length),outputTurbo)){Serial.println("JPEGDEC: openRAM failed");return false;}
   if(fastDecoder->getWidth()!=width||fastDecoder->getHeight()!=height){fastDecoder->close();return false;}
   Job j{};j.data=jpeg;j.length=length;j.x=x;j.y=y;j.width=width;j.height=height;
   j.outWidth=outWidth;j.outHeight=outHeight;j.slotPixels=pixels;
@@ -149,7 +155,9 @@ bool drawTurboScaled(const uint8_t *jpeg,size_t length,int x,int y,int width,int
   tft.startWrite();int result=fastDecoder->decode(0,0,0);
   uint32_t begin=micros();tft.waitDMA();j.timing.dmaWait+=micros()-begin;
   tft.endWrite();fastDecoder->close();
-  j.timing.valid=result&&j.nextX==0&&j.nextY==height;j.timing.fast=j.timing.valid;timing=j.timing;return timing.valid;
+  j.timing.valid=result&&j.nextX==0&&j.nextY==height;j.timing.fast=j.timing.valid;timing=j.timing;
+  if(!timing.valid)Serial.printf("JPEGDEC: decode failed, result %d, position %u/%u, %u/%u\n",result,(unsigned)j.nextX,(unsigned)j.width,(unsigned)j.nextY,(unsigned)j.height);
+  return timing.valid;
 #else
   (void)jpeg;(void)length;(void)x;(void)y;(void)width;(void)height;(void)outWidth;(void)outHeight;return false;
 #endif
