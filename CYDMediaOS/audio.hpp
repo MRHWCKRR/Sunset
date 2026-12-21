@@ -15,7 +15,7 @@ void bluetoothConnect(uint8_t index);
 void bluetoothDisconnect();
 void bluetoothTestTone();
 void bluetoothTick();
-bool bluetoothOpenAudio(const String &path,bool paused=false);
+bool bluetoothOpenAudio(const String &path,bool paused=false,bool lowMemory=false);
 void bluetoothSetPaused(bool paused);
 uint32_t bluetoothAudioPositionMs();
 uint32_t bluetoothAudioDurationMs();

@@ -28,7 +28,8 @@ void audioSetVolume(uint8_t value){value=min(uint8_t(100),value);volumePercent.s
 #if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BLUEDROID_ENABLED) && defined(CONFIG_BT_CLASSIC_ENABLED)
 namespace {
 constexpr uint8_t MAX_DEVICES=16;
-constexpr size_t RING_SIZE=24576;
+constexpr size_t DEFAULT_RING_BYTES=24576;
+size_t ringCapacity=0;
 constexpr uint32_t PCM_BYTES_PER_SECOND=176400;
 constexpr uint32_t SAMPLE_RATE=44100;
 portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
@@ -122,9 +123,9 @@ static int32_t pcmCallback(uint8_t *data,int32_t len){
     }
   }else if(audioPlaying&&!audioPaused&&ring){
     size_t take=min(size_t(len)&~size_t(3),queued);
-    size_t a=min(take,RING_SIZE-tail);
+    size_t a=min(take,ringCapacity-tail);
     memcpy(data,ring+tail,a);memcpy(data+a,ring,take-a);
-    tail=(tail+take)%RING_SIZE;queued-=take;playedBytes+=take;
+    tail=(tail+take)%ringCapacity;queued-=take;playedBytes+=take;
   }
   portEXIT_CRITICAL(&mux);
   const int gain=volumePercent.load();
@@ -225,7 +226,7 @@ void bluetoothTestTone(){
 void bluetoothCloseAudio(){
   portENTER_CRITICAL(&mux);
   audioPlaying=false;audioPaused=false;atEnd=false;head=tail=queued=0;playedBytes=0;completed=false;
-  uint8_t *old=ring;ring=nullptr;toneRemaining=0;
+  uint8_t *old=ring;ring=nullptr;ringCapacity=0;toneRemaining=0;
   portEXIT_CRITICAL(&mux);
   mp3Close();mp3Mode=false;if(audioFile)audioFile.close();
   free(old);
@@ -255,15 +256,22 @@ static bool audioData(const String &path){
   }else if(!ext.endsWith(".pcm"))return false;
   return dataSize>=4&&dataSize%4==0&&audioFile.seek(dataStart);
 }
-bool bluetoothOpenAudio(const String &path,bool paused){
+bool bluetoothOpenAudio(const String &path,bool paused,bool lowMemory){
   bluetoothCloseAudio();
   if(!bluetoothView().connected||!sdReady)return false;
   audioFile=SD.open(path);
   if(!audioFile||audioFile.isDirectory()||audioFile.size()>UINT32_MAX||!audioData(path)){if(audioFile)audioFile.close();dataSize=0;return false;}
-  uint8_t *p=(uint8_t*)malloc(RING_SIZE);
-  if(!p){bluetoothCloseAudio();dataSize=0;return false;}
+  uint8_t *p=nullptr;size_t capacity=0;
+  const size_t choices[]={DEFAULT_RING_BYTES,16384,12288,8192};
+  for(size_t candidate:choices){
+    // Leave room for JPEG decode and Bluetooth runtime allocations.
+    if(lowMemory&&ESP.getFreeHeap()<candidate+12288)continue;
+    p=(uint8_t*)malloc(candidate);if(p){capacity=candidate;break;}
+  }
+  if(!p){Serial.printf("Bluetooth: PCM ring allocation failed, heap %u\n",ESP.getFreeHeap());bluetoothCloseAudio();dataSize=0;return false;}
+  Serial.printf("Bluetooth: PCM ring %u bytes, heap %u, largest %u\n",(unsigned)capacity,ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
   readBytes=0;
-  portENTER_CRITICAL(&mux);ring=p;audioPlaying=true;audioPaused=true;portEXIT_CRITICAL(&mux);
+  portENTER_CRITICAL(&mux);ring=p;ringCapacity=capacity;audioPlaying=true;audioPaused=true;portEXIT_CRITICAL(&mux);
   bluetoothTick();
   bluetoothSetPaused(paused);
   return true;
@@ -307,16 +315,16 @@ void bluetoothTick(){
     uint8_t tmp[2048];
     // Fill the ring in a single tick; one 2 KiB read per video frame
     // cannot supply a 176.4 KB/s stereo PCM stream.
-    for(size_t i=0;i<RING_SIZE/sizeof(tmp)&&!atEnd;++i){
+    for(size_t i=0;i<ringCapacity/sizeof(tmp)&&!atEnd;++i){
       size_t space;
-      portENTER_CRITICAL(&mux);space=RING_SIZE-queued;portEXIT_CRITICAL(&mux);
+      portENTER_CRITICAL(&mux);space=ringCapacity-queued;portEXIT_CRITICAL(&mux);
       if(space<sizeof(tmp)&&space<dataSize-readBytes)break;
       size_t want=min(sizeof(tmp),size_t(dataSize-readBytes));
       if(!want){atEnd=true;break;}
       size_t n=mp3Mode?mp3Read(tmp,want):audioFile.read(tmp,want);if(n>want)n=0;n&=~size_t(3);
       portENTER_CRITICAL(&mux);
       if(ring&&audioPlaying){
-        size_t a=min(n,RING_SIZE-head);memcpy(ring+head,tmp,a);memcpy(ring,tmp+a,n-a);head=(head+n)%RING_SIZE;queued+=n;
+        size_t a=min(n,ringCapacity-head);memcpy(ring+head,tmp,a);memcpy(ring,tmp+a,n-a);head=(head+n)%ringCapacity;queued+=n;
       }
       portEXIT_CRITICAL(&mux);
       readBytes+=n;if(n<want||readBytes>=dataSize)atEnd=true;
@@ -334,7 +342,7 @@ void bluetoothConnect(uint8_t){}
 void bluetoothDisconnect(){}
 void bluetoothTestTone(){}
 void bluetoothTick(){}
-bool bluetoothOpenAudio(const String &,bool){return false;}
+bool bluetoothOpenAudio(const String &,bool,bool){return false;}
 void bluetoothSetPaused(bool){}
 uint32_t bluetoothAudioPositionMs(){return 0;}
 uint32_t bluetoothAudioDurationMs(){return 0;}

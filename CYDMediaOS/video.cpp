@@ -2,6 +2,7 @@
 #include "video.hpp"
 #include "playback_clock.hpp"
 #include "video_strips.hpp"
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -16,6 +17,17 @@ static constexpr size_t WINDOW_SIZE = 16384;
 static constexpr uint32_t INDEX_HEADER = 16, LEGACY_CAP = 2048;
 static uint32_t legacyOffsets[LEGACY_CAP], legacyCount = 0, legacyStride = 16;
 static uint8_t *frame = nullptr;
+static size_t frameCapacity=0;
+static bool memoryLimited=false,frameMemoryFailed=false;
+// Keep the 64 KiB format limit, but allocate only the JPEG bytes we need.
+static bool ensureFrameCapacity(size_t needed){
+  if(needed<=frameCapacity)return true;
+  if(needed>FRAME_MAX)return false;
+  size_t capacity=min(FRAME_MAX,(needed+1023)&~size_t(1023));
+  auto *next=static_cast<uint8_t*>(realloc(frame,capacity));
+  if(!next){frameMemoryFailed=true;Serial.printf("Video: JPEG buffer %u bytes unavailable, heap %u, largest %u\n",(unsigned)capacity,ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));return false;}
+  frame=next;frameCapacity=capacity;return true;
+}
 static uint8_t *readWindow=nullptr;
 static uint32_t windowStart=0,windowLen=0,videoBytes=0,indexBytes=0;
 static uint8_t input[2048];
@@ -209,6 +221,7 @@ static int readIndexedFrame(uint32_t target,uint8_t *dest,ReadTiming &timing){
   timing.index=micros()-t;
   if(end<=begin||end-begin<4||end-begin>FRAME_MAX)return -1;
   size_t len=end-begin;
+  if(dest==frame){if(!ensureFrameCapacity(len))return -1;dest=frame;}
   if(!readIndexedBytes(begin,dest,len,timing)||dest[0]!=0xff||dest[1]!=0xd8||dest[len-2]!=0xff||dest[len-1]!=0xd9)return -1;
   return int(len);
 }
@@ -232,7 +245,7 @@ static bool preparePrefetch(){
 #if !CYD_VIDEO_PREFETCH || defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
   return false;
 #else
-  if(prefetchDisabled||!indexedVideo||!parallelMode()||overlay)return false;
+  if(memoryLimited||prefetchDisabled||!indexedVideo||!parallelMode()||overlay)return false;
   if(!prefetchBuffer)prefetchBuffer=static_cast<uint8_t*>(malloc(FRAME_MAX));
   if(!prefetchBuffer){prefetchDisabled=true;Serial.println("Video: prefetch unavailable (memory)");return false;}
   if(!readRequest){
@@ -257,7 +270,7 @@ void closeVideo() {
   free(readWindow);readWindow=nullptr;windowStart=windowLen=videoBytes=indexBytes=0;
   releaseVideoStrips();stripFailed=turboFailed=boostFailed=false;
   if(file)file.close(); if(seekIndex)seekIndex.close();
-  free(frame); frame=nullptr; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
+  free(frame); frame=nullptr;frameCapacity=0;memoryLimited=frameMemoryFailed=false; pos=used=lastLen=0; frameCount=totalFrames=legacyCount=0;
   indexCacheCount=0;droppedFrames=renderedFrames=0;mediaClock.start(0,15,millis(),false);
   playback=Playback::Idle; overlay=false; tft.clearClipRect();
   // User-selected playback clock persists; menus still use the safe bus clock.
@@ -271,9 +284,10 @@ static void fail(const char *message) {
 static int readFrame() {
   int first=getByte(); if(first<0)return 0;
   int second=getByte(); if(first!=0xff||second!=0xd8)return -1;
+  if(!ensureFrameCapacity(2))return -1;
   frame[0]=0xff; frame[1]=0xd8;
   size_t len=2; bool entropy=false;
-  auto take=[&]()->int { if(len>=FRAME_MAX)return -1; int c=getByte();if(c>=0)frame[len++]=c;return c; };
+  auto take=[&]()->int { if(len>=FRAME_MAX||!ensureFrameCapacity(len+1))return -1; int c=getByte();if(c>=0)frame[len++]=c;return c; };
   while(len<FRAME_MAX) {
     int c=take();if(c<0)break;
     if(entropy){if(c!=0xff)continue;}else if(c!=0xff)break;
@@ -344,20 +358,36 @@ bool openVideo(const String &path,IndexProgress progress) {
   file=SD.open(path);
   if(!file||file.isDirectory()||!file.size()||file.size()>UINT32_MAX){fail("Cannot open video");return false;}
   videoBytes=uint32_t(file.size());
-  frame=static_cast<uint8_t*>(malloc(FRAME_MAX));if(!frame){fail("Not enough memory");return false;}
+  memoryLimited=bluetoothView().enabled;
+  if(!memoryLimited&&!ensureFrameCapacity(FRAME_MAX)){memoryLimited=true;frameMemoryFailed=false;}
+  prefetchDisabled=memoryLimited;
   indexedVideo=openIndex(stem+".idx");
-  if(indexedVideo){readWindow=static_cast<uint8_t*>(malloc(WINDOW_SIZE));Serial.printf("Video: sequential cache %u bytes\n",readWindow?(unsigned)WINDOW_SIZE:0);}
+  if(indexedVideo&&memoryLimited){
+    // Measure the largest indexed frame up front, so audio cannot fragment
+    // the heap before a larger frame is encountered later in playback.
+    uint32_t previous=0,next=0;size_t largest=0;
+    for(uint32_t i=0;i<totalFrames;++i){
+      next=videoBytes;
+      if((i+1<totalFrames&&!indexOffset(i+1,next))||next<=previous||next-previous<4||next-previous>FRAME_MAX){fail("Invalid video index");return false;}
+      largest=max(largest,size_t(next-previous));previous=next;
+      if(i%128==0)delay(1);
+    }
+    if(!ensureFrameCapacity(largest)){fail("JPEG too large for available RAM");return false;}
+  }
+  if(indexedVideo&&!memoryLimited){readWindow=static_cast<uint8_t*>(malloc(WINDOW_SIZE));Serial.printf("Video: sequential cache %u bytes\n",readWindow?(unsigned)WINDOW_SIZE:0);}
   if(!indexedVideo){
     Serial.println("Video: building legacy seek index");
     if(!buildLegacy(progress))Serial.println("Video: legacy seeking unavailable");
+    if(frameMemoryFailed){fail("JPEG too large for available RAM");return false;}
     if(!jump(0)){fail("Cannot rewind video");return false;}
   }
   ReadTiming firstTiming;
   int firstLen=indexedVideo?readIndexedFrame(0,frame,firstTiming):readFrame();
   if(firstLen<=0||!jpegDimensions(frame,firstLen,sourceWidth,sourceHeight)){
-    fail("Invalid video dimensions");return false;
+    fail(frameMemoryFailed?"JPEG too large for available RAM":"Invalid video dimensions");return false;
   }
   if(!indexedVideo&&!jump(0)){fail("Cannot rewind video");return false;}
+  Serial.printf("Video: %s memory mode, JPEG buffer %u bytes, heap %u, largest %u\n",memoryLimited?"reduced":"normal",(unsigned)frameCapacity,ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
   setVideoPortrait(sourceHeight>sourceWidth);
   Serial.printf("Video: %u frames at %u fps, %dx%d (%s)\n",totalFrames,videoFps,sourceWidth,sourceHeight,videoPortrait?"portrait":"landscape");
   audioSidecar=stem+".audio.pcm";audioLastFrame=audioStartFrame=0;
@@ -365,8 +395,8 @@ bool openVideo(const String &path,IndexProgress progress) {
     // Bluetooth consumes substantial heap; prefer one JPEG buffer and
     // synchronous SD reads when audio is enabled.
     free(readWindow);readWindow=nullptr;windowLen=0;
-    videoAudio=bluetoothOpenAudio(audioSidecar,true);
-    prefetchDisabled=videoAudio;
+    videoAudio=bluetoothOpenAudio(audioSidecar,true,true);
+    prefetchDisabled=memoryLimited||videoAudio;
     Serial.printf("Video: Bluetooth sidecar %s, free heap %u\n",videoAudio?"ready":"unavailable",ESP.getFreeHeap());
   }
   tft.setDisplayClock(videoClocks[videoSpeed]);tft.fillScreen(TFT_BLACK);mediaClock.start(0,videoFps,millis());if(videoAudio)bluetoothSetPaused(false);lastTimingLog=millis();resetSample(true);playback=Playback::Playing;return true;
@@ -381,13 +411,13 @@ bool redrawVideo() {
   VideoRect r=videoRect();
   // Boost also scales small JPEGs with nearest-neighbor strip DMA.
   // Preserve the old Turbo+ path for native resolution comparisons.
-  if(boostMode()&&!overlay&&!boostFailed&&r.scale>=1.0f&&r.scale<=2.0f){
+  if(!memoryLimited&&boostMode()&&!overlay&&!boostFailed&&r.scale>=1.0f&&r.scale<=2.0f){
     if(drawTurboScaled(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,r.w,r.h,latestStripTiming))return true;
     boostFailed=true;releaseVideoStrips();Serial.println("Video: Boost renderer unavailable; using normal renderer");
   }
   // Only full, unclipped Native+ frames use strip DMA; normal Native and
   // the overlay use the tested original renderer for comparison and safety.
-  if(videoMode>=4&&r.scale==1.0f&&!overlay&&!stripFailed){
+  if(!memoryLimited&&videoMode>=4&&r.scale==1.0f&&!overlay&&!stripFailed){
     if(videoMode>=6&&!turboFailed){
       if(drawTurboStrips(frame,lastLen,r.x,r.y,sourceWidth,sourceHeight,latestStripTiming))return true;
       turboFailed=true;releaseVideoStrips();Serial.println("Video: JPEGDEC unavailable; using original strip decoder");
@@ -430,12 +460,12 @@ bool seekVideo(uint32_t target,bool resume) {
     for(uint32_t i=start;i<target;++i){if(readFrame()<=0){fail("Seek frame invalid");return false;}if(i%16==0)delay(1);}
     len=readFrame();
   }
-  if(len<=0){fail("Seek frame invalid");return false;}
+  if(len<=0){fail(frameMemoryFailed?"JPEG too large for available RAM":"Seek frame invalid");return false;}
   lastLen=len;frameCount=target+1;
   if(!redrawVideo()){fail("JPEG decode failed");return false;}
   if(!videoAudio&&bluetoothView().connected&&audioSidecar.length()&&SD.exists(audioSidecar)){
-    drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;free(readWindow);readWindow=nullptr;windowLen=0;
-    videoAudio=bluetoothOpenAudio(audioSidecar,true);prefetchDisabled=videoAudio;
+    memoryLimited=true;releaseVideoStrips();drainPrefetch();free(prefetchBuffer);prefetchBuffer=nullptr;free(readWindow);readWindow=nullptr;windowLen=0;
+    videoAudio=bluetoothOpenAudio(audioSidecar,true,true);prefetchDisabled=memoryLimited||videoAudio;
   }
   if(videoAudio){audioLastFrame=audioStartFrame=target;if(!bluetoothSeekAudio(uint64_t(target)*1000/videoFps,resume)){bluetoothCloseAudio();videoAudio=false;}}
   mediaClock.start(target,videoFps,millis(),resume);playback=resume?Playback::Playing:Playback::Paused;resetSample(false);
@@ -475,7 +505,7 @@ bool tickVideo() {
       }
     }
     if(!prefetched){uint32_t begin=micros();len=readIndexedFrame(target,frame,timing);actualReadUs=micros()-begin;}
-    if(len<=0){fail("Invalid indexed JPEG frame");return true;}
+    if(len<=0){fail(frameMemoryFailed?"JPEG too large for available RAM":"Invalid indexed JPEG frame");return true;}
     droppedFrames+=target-frameCount;frameCount=target+1;lastLen=len;
   }else{
   if(target>frameCount && legacyCount){
@@ -492,7 +522,7 @@ bool tickVideo() {
   uint32_t reads=0, begin=millis(); bool fresh=false;
   for(;;){
     int len=readFrame();
-    if(len<0){fail("Invalid or oversized JPEG frame");return true;}
+    if(len<0){fail(frameMemoryFailed?"JPEG too large for available RAM":"Invalid or oversized JPEG frame");return true;}
     if(!len){
       if(!frameCount){fail("No JPEG frames");return true;}
       if(fresh&&!redrawVideo()){fail("JPEG decode failed");return true;}
@@ -508,7 +538,7 @@ bool tickVideo() {
   if(!indexedVideo)actualReadUs=waitTime;
   // Estimate when the current draw will finish. Read that frame in parallel
   // on the other core; bias slightly early to avoid waiting for a future frame.
-  if(indexedVideo&&frameCount<totalFrames&&parallelMode()&&!overlay&&!videoAudio){
+  if(indexedVideo&&frameCount<totalFrames&&parallelMode()&&!overlay&&!videoAudio&&!memoryLimited){
     uint32_t leadMs=estimatedDrawUs/1000;
     uint32_t next=max(frameCount,mediaClock.frame(millis()+(leadMs>4?leadMs-4:0)));
     startPrefetch(min(next,totalFrames-1));
