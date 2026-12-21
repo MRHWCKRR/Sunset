@@ -7,7 +7,9 @@
 namespace SunsetWire {
 constexpr uint32_t BAUD=921600;
 constexpr uint16_t MAX_PAYLOAD=512;
-enum : uint8_t { PING=1, PONG=2, DATA=3, ACK=4 };
+enum : uint8_t { PING=1, PONG=2, DATA=3, ACK=4, STATE_SYNC=5, STATE_SYNC_ACK=6 };
+constexpr uint8_t PROTOCOL_VERSION=2;
+constexpr uint8_t CAP_DIAGNOSTICS=1;
 static inline uint32_t get32(const uint8_t *p){
   return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;
 }

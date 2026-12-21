@@ -194,16 +194,19 @@ static void drawSettings() {
   button(13,181,142,35,"Bluetooth");button(161,181,146,35,"Sunset Link");
 }
 static uint32_t lastLinkDraw=0;
+static LinkView lastLinkView{};
 static void drawLink(){
   auto v=linkView();header("Sunset Link");
-  center(v.connected?"DevKit detected":"Searching for DevKit...",160,62,v.connected?ACCENT:MUTED,1);
-  label("Serial link: 921600 baud",14,83);
-  label(String("DevKit free RAM: ")+(v.connected?String(v.heap/1024)+" KB":"--"),14,104);
-  label(String("Round trip: ")+(v.connected?String(v.rttMs)+" ms":"--"),14,125);
-  label(String("Verified: ")+String(v.verifiedBytes/1024)+" / 32 KB",14,146);
-  label(String("Rate: ")+String(v.rate/1024)+" KB/s  Errors: "+String(v.errors),14,167);
-  button(13,191,294,34,v.testing?"Testing...":"Test transfer",v.connected?CARD:LINE);
-  lastLinkDraw=millis();
+  const char *status=!v.enabled?"Off - standalone":v.synced?"DevKit synced":v.connected?"Update DevKit firmware":"Searching - standalone";
+  center(status,160,50,v.synced?ACCENT:MUTED,1);
+  button(13,67,294,30,v.enabled?"Optional helper: ON":"Optional helper: OFF",v.enabled?ACCENT:CARD);
+  label("Processing: CYD (local)",14,108);
+  label(String("DevKit RAM: ")+(v.connected?String(v.heap/1024)+" KB":"--"),14,125);
+  label(String("Round trip: ")+(v.connected?String(v.rttMs)+" ms":"--"),14,142);
+  label(String("Verified: ")+String(v.verifiedBytes/1024)+" / 32 KB",14,159);
+  label(String("Rate: ")+String(v.rate/1024)+" KB/s  Errors: "+String(v.errors),14,176);
+  button(13,197,294,31,v.testing?"Testing...":"Test transfer",v.synced?CARD:LINE);
+  lastLinkDraw=millis();lastLinkView=v;
 }
 static void drawBluetooth(){
   auto v=bluetoothView();header("Bluetooth");
@@ -244,7 +247,7 @@ static void drawCalibrate() {
 static void changeScreen(Screen next) {
   if(screen==Screen::Player && next!=Screen::Player)closeVideo();
   if(screen==Screen::Audio&&next!=Screen::Audio)bluetoothCloseAudio();
-  if(screen==Screen::Link&&next!=Screen::Link)linkStop();
+  if(screen==Screen::Link&&next!=Screen::Link)linkCancelTest();
   screen=next;notice="";
   switch(screen) {
     case Screen::Home:drawHome();break;
@@ -254,7 +257,7 @@ static void changeScreen(Screen next) {
     case Screen::Calculator:drawCalculator();break;
     case Screen::Settings:drawSettings();break;
     case Screen::Bluetooth:btPage=0;drawBluetooth();break;
-    case Screen::Link:linkStart();drawLink();break;
+    case Screen::Link:drawLink();break;
     case Screen::Audio:drawAudio();break;
     case Screen::Calibrate:calStep=0;drawCalibrate();break;
     default:break;
@@ -329,7 +332,7 @@ static void onTap(int x,int y) {
     else if(y>=181&&y<216)changeScreen(x<156?Screen::Bluetooth:Screen::Link);
     return;
   }
-  if(screen==Screen::Link){if(y>=191&&y<225)linkTest();drawLink();return;}
+  if(screen==Screen::Link){if(y>=67&&y<97)linkSetEnabled(!linkView().enabled);else if(y>=197&&y<228)linkTest();else return;drawLink();return;}
   if(screen==Screen::Bluetooth){
     auto v=bluetoothView();
     if(v.connected){
@@ -370,13 +373,21 @@ void setup() {
 #endif
   changeScreen(prefs.getBytesLength("touch")==sizeof(touchMap)?Screen::Home:Screen::Calibrate);
   Serial.println("UI: first screen drawn");
+  linkInit();
   Serial.println("SD: deferred until Files or Videos opens");
   Serial.printf("CYD OS ready: %u free heap\n",ESP.getFreeHeap());
 }
 void loop() {
   bluetoothTick();
+  linkSetActivity(screen==Screen::Player?LinkActivity::Video:screen==Screen::Audio?LinkActivity::Audio:LinkActivity::Idle);
   linkTick();
-  if(screen==Screen::Link&&!linkView().testing&&millis()-lastLinkDraw>=350)drawLink();
+  if(screen==Screen::Link&&!linkView().testing&&millis()-lastLinkDraw>=350){
+    auto v=linkView();auto &old=lastLinkView;
+    if(v.enabled!=old.enabled||v.connected!=old.connected||v.synced!=old.synced||
+       v.testing!=old.testing||v.heap/1024!=old.heap/1024||v.rttMs!=old.rttMs||
+       v.verifiedBytes!=old.verifiedBytes||v.rate!=old.rate||v.errors!=old.errors)drawLink();
+    else lastLinkDraw=millis();
+  }
   if((screen==Screen::Bluetooth||screen==Screen::Audio)&&millis()-lastBtDraw>=500){
     auto v=bluetoothView();
     bool changed=v.count!=lastBtView.count||v.scanning!=lastBtView.scanning||v.connected!=lastBtView.connected||
